@@ -6,11 +6,10 @@
  *
  * Asserts the full bootstrap surface: worker agent group (default-instance
  * messaging group, mention-sticky/per-thread wiring, seeded default
- * instructions, idle_timeout_ms defaulted through the real container-config
- * path); supervisor agent group + two instance-scoped messaging groups with
- * their distinct wirings; tester messaging group auto-created when the
- * operator's pr-tester agent group exists; idempotent re-run; foreign-wiring
- * drop; engage-mode drift correction; operator idle override respected.
+ * instructions); supervisor agent group + two instance-scoped messaging
+ * groups with their distinct wirings; tester messaging group auto-created
+ * when the operator's pr-tester agent group exists; idempotent re-run;
+ * foreign-wiring drop; engage-mode drift correction.
  */
 import fs from 'fs';
 import path from 'path';
@@ -27,8 +26,6 @@ vi.mock('../../config.js', async () => {
 
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
 import { getAgentGroupByFolder } from '../../db/agent-groups.js';
-import { getContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
-import { configFromDb } from '../../container-config.js';
 import {
   createMessagingGroupAgent,
   getMessagingGroupAgents,
@@ -83,8 +80,8 @@ describe('bootstrapPrFactory', () => {
     expect(wirings[0].ignored_message_policy).toBe('drop');
   });
 
-  it('seeds the worker group with the default triage instructions and a 5-minute idle timeout', () => {
-    const result = bootstrapPrFactory({ workerChannelId: WORKER_CHANNEL });
+  it('seeds the worker group with the default triage instructions', () => {
+    bootstrapPrFactory({ workerChannelId: WORKER_CHANNEL });
 
     // Default review/triage/test-plan workflow lands in the group's
     // CLAUDE.local.md — the operator override point.
@@ -93,20 +90,6 @@ describe('bootstrapPrFactory', () => {
     expect(seeded).toContain('# PR Factory Worker');
     expect(seeded).toContain('PR triage workflow');
     expect(seeded).toContain('send_to_testing');
-
-    // idle_timeout_ms flows through the real DB-backed container-config path.
-    const worker = getAgentGroupByFolder(WORKER_FOLDER)!;
-    const row = getContainerConfig(result.workerAgentGroupId);
-    expect(row?.idle_timeout_ms).toBe(300000);
-    expect(configFromDb(row!, worker).idleTimeoutMs).toBe(300000);
-  });
-
-  it('respects an operator idle_timeout_ms override (including 0) across re-runs', () => {
-    const result = bootstrapPrFactory({ workerChannelId: WORKER_CHANNEL });
-    updateContainerConfigScalars(result.workerAgentGroupId, { idle_timeout_ms: 0 });
-
-    bootstrapPrFactory({ workerChannelId: WORKER_CHANNEL });
-    expect(getContainerConfig(result.workerAgentGroupId)?.idle_timeout_ms).toBe(0);
   });
 
   it('creates the supervisor group plus its two instance-scoped messaging groups with distinct modes', () => {

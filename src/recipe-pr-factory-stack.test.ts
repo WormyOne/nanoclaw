@@ -3,13 +3,13 @@
  *
  * Each component's own tests prove it works alone; this suite proves the
  * components compose. It runs the FULL migration barrel on a fresh DB
- * (core instance substrate + core idle timeout + both component migrations),
- * imports the REAL modules barrel with the PR Factory env primed, fires the
- * real bootstrap through the delivery-adapter-ready callback, and asserts
- * the cross-component invariants no single component test owns:
+ * (core instance substrate + both component migrations), imports the REAL
+ * modules barrel with the PR Factory env primed, fires the real bootstrap
+ * through the delivery-adapter-ready callback, and asserts the
+ * cross-component invariants no single component test owns:
  *
  *   1. the migration chain composes in barrel order on a fresh DB and yields
- *      the composed schema (instance column, idle column, v2 pr_threads);
+ *      the composed schema (instance column, v2 pr_threads);
  *   2. bootstrap on that schema lands all three bot instances on ONE Slack
  *      channel row-set with exact-instance resolution (the UNIQUE triple
  *      from 016 holding under the recipe's full wiring);
@@ -126,17 +126,14 @@ describe('pr-factory recipe — composed stack', () => {
       return row!.version;
     };
 
-    // slack-bots' fork-upgrade shim runs immediately before 016; core's idle
-    // column lands with 017; pr-factory-core's table migration runs last.
+    // slack-bots' fork-upgrade shim runs immediately before 016;
+    // pr-factory-core's table migration runs last.
     expect(versionOf('module-slack-bots-bot-id-to-instance')).toBeLessThan(versionOf('messaging-group-instance'));
-    expect(versionOf('messaging-group-instance')).toBeLessThan(versionOf('container-idle-timeout'));
-    expect(versionOf('container-idle-timeout')).toBeLessThan(versionOf('module-pr-factory-pr-threads-v2'));
+    expect(versionOf('messaging-group-instance')).toBeLessThan(versionOf('module-pr-factory-pr-threads-v2'));
 
     // Composed schema shape.
     const mgCols = (db.pragma('table_info(messaging_groups)') as Array<{ name: string }>).map((c) => c.name);
     expect(mgCols).toContain('instance');
-    const ccCols = (db.pragma('table_info(container_configs)') as Array<{ name: string }>).map((c) => c.name);
-    expect(ccCols).toContain('idle_timeout_ms');
     const prCols = (db.pragma('table_info(pr_threads)') as Array<{ name: string }>).map((c) => c.name);
     expect(prCols).toContain('repo_full_name');
     expect(prCols).not.toContain('bot_id');
@@ -145,7 +142,6 @@ describe('pr-factory recipe — composed stack', () => {
   it('bootstrap on the composed tree: worker, supervisor, and tester instances coexist on one channel', async () => {
     const { getMessagingGroupByPlatform } = await import('./db/messaging-groups.js');
     const { getAgentGroupByFolder } = await import('./db/agent-groups.js');
-    const { getContainerConfig } = await import('./db/container-configs.js');
     const { WORKER_FOLDER } = await import('./modules/pr-factory/bootstrap.js');
     const { SUPERVISOR_INSTANCE } = await import('./channels/slack-supervisor.js');
     const { TESTER_INSTANCE } = await import('./channels/slack-tester.js');
@@ -164,11 +160,9 @@ describe('pr-factory recipe — composed stack', () => {
     const admin = getMessagingGroupByPlatform('slack', `slack:${SUPERVISOR_CHANNEL}`, SUPERVISOR_INSTANCE);
     expect(admin).toBeDefined();
 
-    // The worker group got the recipe's ephemeral-session default through
-    // core's DB-backed container config (017's column).
+    // Bootstrap created the worker agent group on the composed schema.
     const workerAg = getAgentGroupByFolder(WORKER_FOLDER);
     expect(workerAg).toBeDefined();
-    expect(getContainerConfig(workerAg!.id)?.idle_timeout_ms).toBe(300000);
   });
 
   it('exactly one module registers on the single-slot delivery file transform', () => {

@@ -1,9 +1,7 @@
 /**
  * Idempotent setup for the PR Factory:
  *
- *   - PR Factory Worker agent group (one, fixed; default instructions seeded,
- *     idle_timeout_ms defaulted so per-PR containers exit ~5 min after going
- *     quiet instead of waiting for host-sweep's ceiling)
+ *   - PR Factory Worker agent group (one, fixed; default instructions seeded)
  *   - PR Factory Supervisor agent group (optional, gated by config)
  *   - messaging_groups for (PR channel × worker instance) and
  *     (PR channel × supervisor instance)
@@ -17,7 +15,6 @@
  * Called from index.ts at startup once the Slack adapters are ready.
  */
 import { createAgentGroup, getAgentGroupByFolder } from '../../db/agent-groups.js';
-import { getContainerConfig, updateContainerConfigScalars } from '../../db/container-configs.js';
 import {
   createMessagingGroup,
   createMessagingGroupAgent,
@@ -35,9 +32,6 @@ import { SUPERVISOR_FOLDER, SUPERVISOR_INSTRUCTIONS } from './supervisor.js';
 import { WORKER_INSTRUCTIONS } from './worker-instructions.js';
 
 export const WORKER_FOLDER = 'pr-factory-worker';
-
-/** Idle-exit window for per-PR worker containers (ms). */
-const WORKER_IDLE_TIMEOUT_MS = 300_000;
 
 /**
  * The tester agent group is operator-created (its instructions describe the
@@ -65,19 +59,6 @@ function ensureAgentGroup(folder: string, name: string, instructions?: string): 
   initGroupFilesystem(ag, instructions ? { instructions } : undefined);
   log.info('PR factory: created agent group', { id: ag.id, folder });
   return ag;
-}
-
-/**
- * Default the worker's idle_timeout_ms when unset. Self-correcting across
- * upgrades (pre-existing groups pick it up) while respecting an operator
- * override — an explicit value, including 0 to disable, is never touched.
- */
-function ensureWorkerIdleTimeout(agentGroupId: string): void {
-  const config = getContainerConfig(agentGroupId);
-  if (config && config.idle_timeout_ms == null) {
-    updateContainerConfigScalars(agentGroupId, { idle_timeout_ms: WORKER_IDLE_TIMEOUT_MS });
-    log.info('PR factory: defaulted worker idle_timeout_ms', { agentGroupId, idleTimeoutMs: WORKER_IDLE_TIMEOUT_MS });
-  }
 }
 
 /**
@@ -177,7 +158,6 @@ export function bootstrapPrFactory(opts: BootstrapOptions): BootstrapResult {
 
   // === Worker ===
   const worker = ensureAgentGroup(WORKER_FOLDER, 'PR Factory Worker', WORKER_INSTRUCTIONS);
-  ensureWorkerIdleTimeout(worker.id);
   const workerMgId = ensureMessagingGroup('slack', workerPlatformId, undefined, 'PR Factory Worker', 'public');
   dropForeignWirings(workerMgId, worker.id);
   ensureWiring(workerMgId, worker.id, {

@@ -34,12 +34,11 @@ GitHub webhook ──▶ NanoClaw host ──▶ Slack thread per PR (worker bot
 13. [Testing Approval Gate](#testing-approval-gate)
 14. [Skill Edit Approval Gate](#skill-edit-approval-gate)
 15. [GitHub CLI Approval Gate](#github-cli-approval-gate)
-16. [Idle Timeout: Ephemeral Worker Sessions](#idle-timeout)
-17. [Slack: Three Bots, One Channel Type](#slack-three-bots-one-channel-type)
-18. [Slack Canvases](#slack-canvases)
-19. [Activity Log](#activity-log)
-20. [File Map](#file-map)
-21. [Manual Operations](#manual-operations)
+16. [Slack: Three Bots, One Channel Type](#slack-three-bots-one-channel-type)
+17. [Slack Canvases](#slack-canvases)
+18. [Activity Log](#activity-log)
+19. [File Map](#file-map)
+20. [Manual Operations](#manual-operations)
 
 ---
 
@@ -134,10 +133,9 @@ Runs on every boot (from the adapter-ready callback). All operations are idempot
 ### Worker
 
 1. Agent group `pr-factory-worker`, created via `initGroupFilesystem(ag, { instructions })` — the default triage/review/test-plan workflow is seeded into `groups/pr-factory-worker/CLAUDE.local.md` once, never overwritten.
-2. `idle_timeout_ms` defaulted to `300000` in the group's container config when unset (operator overrides, including `0`, are respected on re-runs).
-3. Messaging group `slack:<WORKER_CHANNEL_ID>` on the **default instance** (`'slack'`), `unknown_sender_policy: 'public'`.
-4. Wiring: `engage_mode: 'mention-sticky'`, `session_mode: 'per-thread'`, `sender_scope: 'all'`, `ignored_message_policy: 'drop'`. The PR handler pre-subscribes each new PR thread, so in-thread replies engage the worker without an @-mention.
-5. **Foreign-wiring cleanup** — any other agent group wired to the worker's row is dropped (prevents legacy groups double-engaging).
+2. Messaging group `slack:<WORKER_CHANNEL_ID>` on the **default instance** (`'slack'`), `unknown_sender_policy: 'public'`.
+3. Wiring: `engage_mode: 'mention-sticky'`, `session_mode: 'per-thread'`, `sender_scope: 'all'`, `ignored_message_policy: 'drop'`. The PR handler pre-subscribes each new PR thread, so in-thread replies engage the worker without an @-mention.
+4. **Foreign-wiring cleanup** — any other agent group wired to the worker's row is dropped (prevents legacy groups double-engaging).
 
 ### Supervisor (when `PR_FACTORY_SUPERVISOR_SLACK_CHANNEL_ID` is set)
 
@@ -219,6 +217,8 @@ Registers a **raw HTTP handler** at `/webhook/github` on the shared webhook serv
   7. Pre-subscribe the worker to the thread (mention-sticky wiring).
   8. Refresh the repo mirror (`PR_FACTORY_REPO_MIRROR_DIR`) — best-effort `git fetch` + `reset --hard origin/main`.
   9. Fetch the diff (truncated at 50k chars), write the trigger message (with the triage directive — see the next section) to the session's inbound DB, wake the container.
+
+Per-PR worker sessions have no dedicated fast teardown: idle workers are reaped by host-sweep's 30-minute staleness ceiling.
 
 ### The PR_CONTEXT contract
 
@@ -383,20 +383,6 @@ Keys are exactly the namespaced user ids core's approval flow reports (`<channel
 
 ---
 
-## Idle Timeout
-
-Per-PR worker sessions are ephemeral. The idle timeout is core infrastructure (DB-backed container config, migration `017-container-idle-timeout`): `container_configs.idle_timeout_ms` rides container.json into the agent-runner, whose idle tracker exits 0 after that long with no inbound messages — once it has processed at least one batch (a fresh container never idle-exits before its first trigger).
-
-Bootstrap defaults the worker group to `300000` (5 minutes) when unset. Operators tune it per group:
-
-```bash
-pnpm run ncl groups config update --id <group-id> --idle-timeout-ms 600000   # or 0 to disable
-```
-
-Host-sweep's 30-minute ceiling still reaps idle workers eventually; the idle timeout is the fast teardown.
-
----
-
 ## Slack: Three Bots, One Channel Type
 
 Three Slack apps in one workspace, on core's native channel-instance substrate (upstream PR #2733; `slack-bots` component). One instance value per adapter drives the registry key, the webhook route, the Chat SDK state namespace, and the `messaging_groups.instance` column:
@@ -439,7 +425,7 @@ tail -f data/pr-activity/<owner>/<repo>/*.log     # all PRs
 | File | Component | Purpose |
 |------|-----------|---------|
 | `index.ts` | core | Module entry: env gating, six delivery actions, adapter-ready bootstrap + webhook + orchestrator init, approval-resolved hook, shutdown |
-| `bootstrap.ts` | core | Idempotent entity setup (worker / supervisor / tester), instance-keyed lookups, foreign-wiring cleanup, drift correction, idle default |
+| `bootstrap.ts` | core | Idempotent entity setup (worker / supervisor / tester), instance-keyed lookups, foreign-wiring cleanup, drift correction |
 | `defaults.ts` | core | `DEFAULT_REPO`, `REPO_MIRROR_DIR`, `REVIEW_SKILL` + `triageDirective()` |
 | `worker-instructions.ts` | core | Default triage/review/test-plan group instructions (the operator override point) |
 | `webhook.ts` | core | GitHub webhook: HMAC, event/action filter, `PREvent` parsing |

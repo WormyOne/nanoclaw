@@ -37,7 +37,6 @@ The components make near-zero core edits because core already ships the hooks th
 | `grep -q 'export function registerApprovalResolvedHandler' src/modules/approvals/primitive.ts && echo OK` | PR #2737 — approval-resolved hook |
 | `awk '/export function writeOutboundDirect/,/^}/' src/session-manager.ts \| grep -q openOutboundDbRw && echo OK` | PR #2738 — writeOutboundDirect read-write fix |
 | `grep -q 'export function registerWebhookHandler' src/webhook-server.ts && echo OK` | PR #2739 — raw webhook-route registry |
-| `test -f src/db/migrations/017-container-idle-timeout.ts && grep -q 'idle_timeout_ms' src/db/container-configs.ts && echo OK` | PR #2740 — DB-backed container idle timeout |
 
 The component SKILL.mds re-probe the subset each one depends on; this table is the full train.
 
@@ -84,7 +83,7 @@ pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit
 (cd container/agent-runner && bun test)
 ```
 
-All suites green. `src/recipe-pr-factory-stack.test.ts` is the composed-stack leg: it runs the full migration chain (instance substrate + idle timeout + the two component migrations) on a fresh DB, bootstraps the PR Factory entities on that composed schema, asserts the delivery file-transform slot has exactly one registrant across all modules, and runs `sync-skill-files.sh --all --check` so a drifted component mirror fails CI. Each component's own guard tests cover its integration points.
+All suites green. `src/recipe-pr-factory-stack.test.ts` is the composed-stack leg: it runs the full migration chain (instance substrate + the two component migrations) on a fresh DB, bootstraps the PR Factory entities on that composed schema, asserts the delivery file-transform slot has exactly one registrant across all modules, and runs `sync-skill-files.sh --all --check` so a drifted component mirror fails CI. Each component's own guard tests cover its integration points.
 
 ## What you get
 
