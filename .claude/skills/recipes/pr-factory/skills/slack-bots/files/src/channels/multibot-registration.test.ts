@@ -28,27 +28,35 @@
 import { describe, expect, it } from 'vitest';
 
 import { getRegisteredChannelNames } from './channel-registry.js';
-import { SUPERVISOR_INSTANCE } from './slack-supervisor.js';
-import { TESTER_INSTANCE } from './slack-tester.js';
 import './index.js'; // the real barrel — triggers every channel's self-registration
+
+// Snapshot the registry immediately after the barrel evaluates. Registration
+// must be attributable to the barrel's own import lines: statically importing
+// slack-supervisor.js / slack-tester.js here (e.g. for their instance-name
+// constants) would run their top-level registerChannelAdapter calls and mask
+// a deleted barrel line. The constants test below uses dynamic import, which
+// only evaluates after this snapshot is taken.
+const namesAfterBarrel = getRegisteredChannelNames();
 
 describe('pr-factory slack bots registration', () => {
   it('registers slack-supervisor via the channel barrel', () => {
-    expect(getRegisteredChannelNames()).toContain('slack-supervisor');
+    expect(namesAfterBarrel).toContain('slack-supervisor');
   });
 
   it('registers slack-tester via the channel barrel', () => {
-    expect(getRegisteredChannelNames()).toContain('slack-tester');
+    expect(namesAfterBarrel).toContain('slack-tester');
   });
 
   it('stock slack channel is present (prerequisite: /add-slack)', () => {
-    expect(getRegisteredChannelNames()).toContain('slack');
+    expect(namesAfterBarrel).toContain('slack');
   });
 
-  it('instance-name exports stay stable (cross-skill contract with pr-factory-core)', () => {
+  it('instance-name exports stay stable (cross-skill contract with pr-factory-core)', async () => {
     // pr-factory-core's bootstrap stamps messaging_groups.instance with these
     // values; the webhook routes /webhook/<instance> and the Chat SDK state
     // namespaces derive from them too. Renaming either breaks live installs.
+    const { SUPERVISOR_INSTANCE } = await import('./slack-supervisor.js');
+    const { TESTER_INSTANCE } = await import('./slack-tester.js');
     expect(SUPERVISOR_INSTANCE).toBe('slack-supervisor');
     expect(TESTER_INSTANCE).toBe('slack-tester');
   });
