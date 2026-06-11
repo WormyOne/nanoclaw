@@ -13,7 +13,6 @@ import { migration013 } from './013-approval-render-metadata.js';
 import { migration014 } from './014-container-configs.js';
 import { migration015 } from './015-cli-scope.js';
 import { migration016 } from './016-messaging-group-instance.js';
-import { migration017 } from './017-container-idle-timeout.js';
 import { moduleApprovalsPendingApprovals } from './module-approvals-pending-approvals.js';
 import { modulePrFactoryPrThreadsV2 } from './module-pr-factory-pr-threads-v2.js';
 import { moduleSlackBotsBotIdToInstance } from './module-slack-bots-bot-id-to-instance.js';
@@ -54,7 +53,6 @@ export const migrations: Migration[] = [
   // UNIQUE(channel_type, platform_id, instance). No-op on fresh DBs.
   moduleSlackBotsBotIdToInstance,
   migration016,
-  migration017,
   modulePrFactoryPrThreadsV2,
 ];
 
