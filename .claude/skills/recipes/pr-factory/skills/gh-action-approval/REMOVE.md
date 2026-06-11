@@ -30,7 +30,7 @@ The mapped gh accounts' host logins (`gh auth login`, `~/.config/gh/hosts.yml`) 
 
 ## 5. Pending cards
 
-Any open `pr_gh` approval cards become dead after removal (the handler is gone). Resolve or dismiss outstanding cards before restarting, or delete the rows (`pending_approvals` where `action = 'pr_gh'`) and accept the stale Slack cards.
+Any open `pr_gh` approval cards become dead after removal (the handler is gone). Resolve or dismiss outstanding cards before restarting, or delete the rows through the sanctioned query wrapper — `pnpm exec tsx scripts/q.ts data/v2.db "DELETE FROM pending_approvals WHERE action = 'pr_gh';"` — and accept the stale Slack cards.
 
 ## 6. Restart and validate
 
