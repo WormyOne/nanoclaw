@@ -362,17 +362,32 @@ async function deliverMessage(
   // Read file attachments from outbox if the content declares files.
   // File I/O lives in session-manager.ts (symmetric with inbound
   // extractAttachmentFiles) — delivery just hands buffers to the adapter.
-  const files =
+  let files =
     Array.isArray(content.files) && content.files.length > 0
       ? readOutboxFiles(session.agent_group_id, session.id, msg.id, content.files as string[])
       : undefined;
+
+  // Apply the file transform hook (e.g. converting .md files to Slack
+  // Canvases). Best-effort: a throwing transform falls back to delivering
+  // the original message untouched.
+  let deliveryContent = msg.content;
+  if (fileTransform && files && files.length > 0) {
+    try {
+      const result = await fileTransform(session, content, files);
+      files = result.files;
+      deliveryContent = JSON.stringify(result.content);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- transform is best-effort by contract; the untransformed message still delivers
+    } catch (err) {
+      log.warn('File transform failed, delivering original', { err, sessionId: session.id });
+    }
+  }
 
   const platformMsgId = await deliveryAdapter.deliver(
     msg.channel_type,
     msg.platform_id,
     msg.thread_id,
     msg.kind,
-    msg.content,
+    deliveryContent,
     files,
     deliverInstance,
   );
@@ -420,6 +435,31 @@ export function registerDeliveryAction(action: string, handler: DeliveryActionHa
 /** Look up a registered delivery-action handler. Lets module registrations be behavior-tested. */
 export function getDeliveryAction(action: string): DeliveryActionHandler | undefined {
   return actionHandlers.get(action);
+}
+
+/**
+ * File transform hook — lets a module intercept outbound file attachments
+ * before delivery (e.g. converting .md files to Slack Canvases).
+ *
+ * The transform receives the session, the parsed message content, and the
+ * resolved outbox files. It returns { files, content } — either unchanged or
+ * with files removed and content modified (e.g. a canvas link appended to
+ * the text).
+ *
+ * Single-slot: one transform at a time; a later registrant replaces the
+ * earlier one. An ordered transform chain is the natural upgrade if a second
+ * consumer ever appears.
+ */
+export type FileTransformFn = (
+  session: Session,
+  content: Record<string, unknown>,
+  files: OutboundFile[],
+) => Promise<{ files?: OutboundFile[]; content: Record<string, unknown> }>;
+
+let fileTransform: FileTransformFn | null = null;
+
+export function registerFileTransform(transform: FileTransformFn): void {
+  fileTransform = transform;
 }
 
 /**

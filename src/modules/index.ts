@@ -23,3 +23,6 @@ import './permissions/index.js';
 import './agent-to-agent/index.js';
 import './self-mod/index.js';
 import './pr-factory/index.js';
+import './pr-factory/gh-action-approval.js';
+import './pr-factory/test-orchestrator.js';
+import './pr-factory/slack-canvas.js';

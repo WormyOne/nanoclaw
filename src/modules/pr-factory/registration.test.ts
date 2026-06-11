@@ -198,6 +198,11 @@ describe('pr-factory module registration via the real modules barrel', () => {
       initSessionFolder('ag-gh', 'sess-gh');
 
       await import('../index.js');
+      // In a composed tree the gh-action-approval component may be installed
+      // (its barrel import registers an executor on the seam) — clear the
+      // seam so this case pins core's not-installed fallback either way.
+      const { setGhActionHandler } = await import('../pr-factory/gh-action.js');
+      setGhActionHandler(null);
       const { getDeliveryAction } = await import('../../delivery.js');
       const handler = getDeliveryAction('pr_gh');
       expect(handler).toBeDefined();

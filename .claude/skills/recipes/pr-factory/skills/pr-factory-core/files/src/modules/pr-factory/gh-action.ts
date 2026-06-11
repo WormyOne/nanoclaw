@@ -18,7 +18,8 @@ export type GhActionHandler = (content: Record<string, unknown>, session: Sessio
 
 let handler: GhActionHandler | null = null;
 
-export function setGhActionHandler(h: GhActionHandler): void {
+/** Register the executor (or pass null to unregister, e.g. to pin the fallback in tests). */
+export function setGhActionHandler(h: GhActionHandler | null): void {
   handler = h;
 }
 
