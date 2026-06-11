@@ -5,9 +5,10 @@
 #
 # Each skill that owns code lists its files in its skill folder's files.txt
 # (one repo-relative path per line; blank lines and #-comments ignored).
-# Skill folders live at either layer:
+# Skill folders live at any of three layers:
 #
 #   .claude/skills/<name>/                          (top-level skills)
+#   .claude/skills/recipes/<recipe>/                (a recipe's own files)
 #   .claude/skills/recipes/<recipe>/skills/<name>/  (recipe components)
 #
 # The canonical copy is the in-tree file; this script copies each listed path
@@ -18,8 +19,8 @@
 #   scripts/sync-skill-files.sh <skill-path> [--check]
 #   scripts/sync-skill-files.sh --all [--check]
 #
-# <skill-path> is relative to .claude/skills/ — e.g. `add-foo` or
-# `recipes/pr-factory/skills/slack-bots`.
+# <skill-path> is relative to .claude/skills/ — e.g. `add-foo`,
+# `recipes/pr-factory`, or `recipes/pr-factory/skills/slack-bots`.
 #
 # --check: byte-compare instead of copy; exit 1 listing drifted or missing
 #          mirror files.
@@ -92,7 +93,7 @@ sync_skill() {
 if [ "$TARGET" = "--all" ]; then
   status=0
   found=0
-  for manifest in "$SKILLS_DIR"/*/files.txt "$SKILLS_DIR"/recipes/*/skills/*/files.txt; do
+  for manifest in "$SKILLS_DIR"/*/files.txt "$SKILLS_DIR"/recipes/*/files.txt "$SKILLS_DIR"/recipes/*/skills/*/files.txt; do
     [ -f "$manifest" ] || continue
     found=1
     dir="${manifest%/files.txt}"

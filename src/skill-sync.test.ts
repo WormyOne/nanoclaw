@@ -4,21 +4,22 @@
  * Every skill that owns in-tree code lists its files in its skill folder's
  * `files.txt` (one repo-relative path per line) and carries a generated
  * mirror under `<skill-folder>/files/`, produced by
- * `scripts/sync-skill-files.sh <skill-path>`. Skill folders live at either
- * layer:
+ * `scripts/sync-skill-files.sh <skill-path>`. Skill folders live at any of
+ * three layers:
  *
  *   .claude/skills/<name>/                          (top-level skills)
+ *   .claude/skills/recipes/<recipe>/                (a recipe's own files)
  *   .claude/skills/recipes/<recipe>/skills/<name>/  (recipe components)
  *
  * The in-tree file is canonical. This test asserts, for every manifest at
- * both layers:
+ * every layer:
  *   1. every listed path exists in the tree, and
  *   2. each listed file matches its mirror byte-for-byte (re-run the sync
  *      script after editing canon — a missing files/ mirror is a failure,
  *      not a skip).
  *
  * A fixture-driven suite additionally guards the discovery and the script's
- * `--all` glob: dropping either layer from the scan goes red even while the
+ * `--all` glob: dropping any layer from the scan goes red even while the
  * repo has no manifests at that layer yet.
  */
 import { spawnSync } from 'child_process';
@@ -38,13 +39,14 @@ interface Manifest {
   mirrorDir: string;
 }
 
-/** Skill folders at both layers, relative to .claude/skills/. */
+/** Skill folders at all three layers, relative to .claude/skills/. */
 function skillDirs(skillsDir: string): string[] {
   if (!fs.existsSync(skillsDir)) return [];
   const dirs = fs.readdirSync(skillsDir).filter((name) => name !== 'recipes');
   const recipesDir = path.join(skillsDir, 'recipes');
   if (fs.existsSync(recipesDir)) {
     for (const recipe of fs.readdirSync(recipesDir)) {
+      dirs.push(path.join('recipes', recipe));
       const componentsDir = path.join(recipesDir, recipe, 'skills');
       if (!fs.existsSync(componentsDir)) continue;
       for (const component of fs.readdirSync(componentsDir)) {
@@ -105,11 +107,12 @@ describe('skill file manifests', () => {
   );
 });
 
-describe('skill-sync infra covers both skill layers (fixture)', () => {
+describe('skill-sync infra covers all three skill layers (fixture)', () => {
   // A throwaway repo with one manifest per layer. The sync script computes
   // REPO_ROOT from its own location, so it gets copied into the fixture.
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-sync-fixture-'));
   const topDir = path.join(fixtureRoot, '.claude', 'skills', 'demo-top');
+  const recipeDir = path.join(fixtureRoot, '.claude', 'skills', 'recipes', 'demo-recipe');
   const nestedDir = path.join(fixtureRoot, '.claude', 'skills', 'recipes', 'demo-recipe', 'skills', 'demo-component');
 
   fs.mkdirSync(path.join(fixtureRoot, 'scripts'), { recursive: true });
@@ -117,10 +120,13 @@ describe('skill-sync infra covers both skill layers (fixture)', () => {
 
   fs.mkdirSync(path.join(fixtureRoot, 'src'), { recursive: true });
   fs.writeFileSync(path.join(fixtureRoot, 'src', 'top-canon.ts'), 'export const layer = "top";\n');
+  fs.writeFileSync(path.join(fixtureRoot, 'src', 'recipe-canon.ts'), 'export const layer = "recipe";\n');
   fs.writeFileSync(path.join(fixtureRoot, 'src', 'nested-canon.ts'), 'export const layer = "nested";\n');
 
   fs.mkdirSync(topDir, { recursive: true });
   fs.writeFileSync(path.join(topDir, 'files.txt'), 'src/top-canon.ts\n');
+  fs.mkdirSync(recipeDir, { recursive: true });
+  fs.writeFileSync(path.join(recipeDir, 'files.txt'), 'src/recipe-canon.ts\n');
   fs.mkdirSync(nestedDir, { recursive: true });
   fs.writeFileSync(path.join(nestedDir, 'files.txt'), 'src/nested-canon.ts\n');
 
@@ -135,19 +141,23 @@ describe('skill-sync infra covers both skill layers (fixture)', () => {
     return { status: res.status, stderr: res.stderr };
   }
 
-  it('discovery sees manifests at both layers', () => {
+  it('discovery sees manifests at all three layers', () => {
     const manifests = readManifests(fixtureRoot);
     expect(manifests.map((m) => m.skill).sort()).toEqual([
       'demo-top',
+      path.join('recipes', 'demo-recipe'),
       path.join('recipes', 'demo-recipe', 'skills', 'demo-component'),
     ]);
   });
 
-  it('--all syncs mirrors at both layers', () => {
+  it('--all syncs mirrors at all three layers', () => {
     const res = runSync('--all');
     expect(res.status).toBe(0);
     expect(fs.readFileSync(path.join(topDir, 'files', 'src', 'top-canon.ts'), 'utf8')).toBe(
       'export const layer = "top";\n',
+    );
+    expect(fs.readFileSync(path.join(recipeDir, 'files', 'src', 'recipe-canon.ts'), 'utf8')).toBe(
+      'export const layer = "recipe";\n',
     );
     expect(fs.readFileSync(path.join(nestedDir, 'files', 'src', 'nested-canon.ts'), 'utf8')).toBe(
       'export const layer = "nested";\n',
