@@ -192,6 +192,31 @@ export function getPendingApprovalsByAction(action: string): PendingApproval[] {
   return getDb().prepare('SELECT * FROM pending_approvals WHERE action = ?').all(action) as PendingApproval[];
 }
 
+export function getPendingApprovalsBySessionAction(sessionId: string, action: string): PendingApproval[] {
+  return getDb()
+    .prepare('SELECT * FROM pending_approvals WHERE session_id = ? AND action = ?')
+    .all(sessionId, action) as PendingApproval[];
+}
+
+export function getPendingApprovalsBySession(sessionId: string): PendingApproval[] {
+  return getDb()
+    .prepare('SELECT * FROM pending_approvals WHERE session_id = ? AND status = ?')
+    .all(sessionId, 'pending') as PendingApproval[];
+}
+
+export function updatePendingApprovalPlatformMessageId(approvalId: string, platformMessageId: string): void {
+  getDb()
+    .prepare('UPDATE pending_approvals SET platform_message_id = ? WHERE approval_id = ?')
+    .run(platformMessageId, approvalId);
+}
+
+export function deletePendingApprovalsBySessionAction(sessionId: string, action: string): number {
+  const result = getDb()
+    .prepare('DELETE FROM pending_approvals WHERE session_id = ? AND action = ?')
+    .run(sessionId, action);
+  return result.changes;
+}
+
 /**
  * Resolve ask_question render metadata (title + normalized options) for any
  * card, regardless of whether it was persisted as a pending_question (generic

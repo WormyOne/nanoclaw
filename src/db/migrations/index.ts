@@ -15,6 +15,7 @@ import { migration015 } from './015-cli-scope.js';
 import { migration016 } from './016-messaging-group-instance.js';
 import { migration017 } from './017-container-idle-timeout.js';
 import { moduleApprovalsPendingApprovals } from './module-approvals-pending-approvals.js';
+import { modulePrFactoryPrThreadsV2 } from './module-pr-factory-pr-threads-v2.js';
 import { moduleSlackBotsBotIdToInstance } from './module-slack-bots-bot-id-to-instance.js';
 import { moduleApprovalsTitleOptions } from './module-approvals-title-options.js';
 
@@ -54,6 +55,7 @@ export const migrations: Migration[] = [
   moduleSlackBotsBotIdToInstance,
   migration016,
   migration017,
+  modulePrFactoryPrThreadsV2,
 ];
 
 /** Row shape of PRAGMA foreign_key_check. Child rowids are stable across a
