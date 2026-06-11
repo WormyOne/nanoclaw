@@ -7,6 +7,7 @@ import { createSlackAdapter } from '@chat-adapter/slack';
 import { readEnvFile } from '../env.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { slackBotUserIds, registerSlackBotUserId, withSiblingEchoGuard } from './slack-bot-ids.js';
 
 registerChannelAdapter('slack', {
   factory: () => {
@@ -16,6 +17,7 @@ registerChannelAdapter('slack', {
       botToken: env.SLACK_BOT_TOKEN,
       signingSecret: env.SLACK_SIGNING_SECRET,
     });
+    void registerSlackBotUserId(env.SLACK_BOT_TOKEN, 'worker');
     const bridge = createChatSdkBridge({ adapter: slackAdapter, concurrency: 'concurrent', supportsThreads: true });
     bridge.resolveChannelName = async (platformId: string) => {
       try {
@@ -25,6 +27,6 @@ registerChannelAdapter('slack', {
         return null;
       }
     };
-    return bridge;
+    return withSiblingEchoGuard(bridge, slackBotUserIds);
   },
 });

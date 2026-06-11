@@ -8,3 +8,5 @@
 
 import './cli.js';
 import './slack.js';
+import './slack-supervisor.js';
+import './slack-tester.js';

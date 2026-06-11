@@ -15,6 +15,7 @@ import { migration015 } from './015-cli-scope.js';
 import { migration016 } from './016-messaging-group-instance.js';
 import { migration017 } from './017-container-idle-timeout.js';
 import { moduleApprovalsPendingApprovals } from './module-approvals-pending-approvals.js';
+import { moduleSlackBotsBotIdToInstance } from './module-slack-bots-bot-id-to-instance.js';
 import { moduleApprovalsTitleOptions } from './module-approvals-title-options.js';
 
 export interface Migration {
@@ -46,6 +47,11 @@ export const migrations: Migration[] = [
   migration013,
   migration014,
   migration015,
+  // Fork-upgrade shim (pr-factory slack-bots skill): must run immediately
+  // BEFORE 016 — converts bot_id-shaped fork DBs to 016's target schema so
+  // 016's recreate/backfill neither drops bot_id nor collides on the new
+  // UNIQUE(channel_type, platform_id, instance). No-op on fresh DBs.
+  moduleSlackBotsBotIdToInstance,
   migration016,
   migration017,
 ];
