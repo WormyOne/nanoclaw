@@ -11,7 +11,7 @@ import { execFileSync, execSync, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import type { ChannelAdapter, ChannelSetup, InboundMessage, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
@@ -1892,8 +1892,31 @@ export function createSignalAdapter(config: {
       tempPaths.push(tempPath);
     }
 
+    // The `send` RPC reads attachment paths from the DAEMON's filesystem. When
+    // the daemon runs in a container it cannot see the host temp files, so copy
+    // each into the container and hand the daemon the in-container path (mirror
+    // of the inbound docker-cp staging). Without this, attachments silently
+    // never arrive on a containerized daemon.
+    const container = config.attachmentContainer;
+    let rpcPaths = tempPaths;
+    let containerPaths: string[] = [];
+    if (container) {
+      containerPaths = tempPaths.map((p) => `/tmp/${basename(p)}`);
+      for (let i = 0; i < tempPaths.length; i++) {
+        try {
+          execFileSync('docker', ['cp', tempPaths[i], `${container}:${containerPaths[i]}`], { stdio: 'ignore' });
+        } catch (err) {
+          log.error('Signal: docker cp of outbound attachment failed', {
+            file: tempPaths[i],
+            err: String(err),
+          });
+        }
+      }
+      rpcPaths = containerPaths;
+    }
+
     try {
-      const params: Record<string, unknown> = { attachments: tempPaths };
+      const params: Record<string, unknown> = { attachments: rpcPaths };
       if (config.account) params.account = config.account;
       if (platformId.startsWith('group:')) {
         params.groupId = platformId.slice('group:'.length);
@@ -1910,6 +1933,15 @@ export function createSignalAdapter(config: {
           unlinkSync(p);
         } catch {
           /* best-effort cleanup */
+        }
+      }
+      if (container && containerPaths.length > 0) {
+        try {
+          // -u 0: docker cp writes the file as root and /tmp is sticky, so a
+          // non-root exec can't unlink it. Cleanup is best-effort regardless.
+          execFileSync('docker', ['exec', '-u', '0', container, 'rm', '-f', ...containerPaths], { stdio: 'ignore' });
+        } catch {
+          /* best-effort in-container cleanup */
         }
       }
     }
