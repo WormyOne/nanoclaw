@@ -148,6 +148,15 @@ export interface ChannelAdapter {
   createGroup?(name: string, members?: string[]): Promise<string | null>;
 
   /**
+   * Add and/or remove (kick) members of an existing group, identified by its
+   * `platformId` (the same id `deliver` receives, e.g. `group:<id>` on Signal).
+   * Returns true on success. Like `createGroup`, a consumer-agnostic primitive:
+   * the LLM path is one caller, a non-LLM bot can call it directly. Only
+   * implemented by group-capable adapters.
+   */
+  updateGroupMembers?(platformId: string, ops: { add?: string[]; remove?: string[] }): Promise<boolean>;
+
+  /**
    * Subscribe the bot to a thread so follow-up messages route via the
    * platform's "subscribed message" path (onSubscribedMessage in Chat SDK).
    * Called by the router when a mention-sticky wiring first engages in a

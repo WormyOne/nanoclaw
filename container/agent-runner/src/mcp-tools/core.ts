@@ -395,4 +395,51 @@ export const createGroup: McpToolDefinition = {
   },
 };
 
-registerTools([sendMessage, sendFile, editMessage, addReaction, setTyping, createGroup]);
+export const updateGroupMembers: McpToolDefinition = {
+  tool: {
+    name: 'update_group_members',
+    description:
+      'Add or remove (kick) members of an existing group you can message. `to` is the group destination name ' +
+      '(omit it if the current conversation IS the group). `add` and/or `remove` are lists of platform ' +
+      'identifiers (e.g. phone numbers like "+15551234567" for Signal); removing kicks them from the group. ' +
+      'You get a follow-up message reporting the outcome. Only works on group destinations on group-capable ' +
+      'channels (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Group destination name (optional if the current chat is the group)' },
+        add: { type: 'array', items: { type: 'string' }, description: 'Members to add' },
+        remove: { type: 'array', items: { type: 'string' }, description: 'Members to remove (kick)' },
+      },
+      required: [],
+    },
+  },
+  async handler(args) {
+    const add = Array.isArray(args.add) ? (args.add as unknown[]).filter((m) => typeof m === 'string') : [];
+    const remove = Array.isArray(args.remove) ? (args.remove as unknown[]).filter((m) => typeof m === 'string') : [];
+    if (add.length === 0 && remove.length === 0) return err('Specify at least one member to add or remove.');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+    if (!routing.platform_id.startsWith('group:')) {
+      return err(`"${routing.resolvedName}" is not a group — update_group_members only works on group destinations.`);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({
+        action: 'update_group_members',
+        platformId: routing.platform_id,
+        channelType: routing.channel_type,
+        add,
+        remove,
+      }),
+    });
+
+    log(`update_group_members: ${routing.resolvedName} (+${add.length}/-${remove.length})`);
+    return ok(`Member update queued for ${routing.resolvedName} — you'll get a follow-up with the result.`);
+  },
+};
+
+registerTools([sendMessage, sendFile, editMessage, addReaction, setTyping, createGroup, updateGroupMembers]);

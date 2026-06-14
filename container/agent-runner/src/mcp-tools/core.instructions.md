@@ -42,6 +42,10 @@ This is platform-agnostic; on channels without a typing indicator it's a harmles
 
 On group-capable channels (e.g. Signal) you can create a new group with yourself as admin: `mcp__nanoclaw__create_group({ name, members? })`, where `members` is an optional list of platform identifiers (e.g. phone numbers like `"+15551234567"` on Signal). The call returns immediately; you'll get a **follow-up message** reporting success (with the new group id) or failure — wait for it rather than assuming it worked. The new group is wired to you automatically and becomes addressable as a destination when your session next spawns.
 
+### Managing group members (`update_group_members`)
+
+To add or remove (kick) people from a group you can message: `mcp__nanoclaw__update_group_members({ to, add?, remove? })`. `to` is the group's destination name (omit it if the current conversation *is* the group); `add`/`remove` are lists of platform identifiers (e.g. phone numbers for Signal). Removing kicks them out. You'll get a follow-up message with the outcome.
+
 ### Internal thoughts
 
 Wrap reasoning in `<internal>...</internal>` tags to mark it as scratchpad — logged but not sent.

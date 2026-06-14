@@ -1546,6 +1546,81 @@ export function createSignalAdapter(config: {
   }
 
   /**
+   * Add and/or remove (kick) members of an existing Signal group. Consumer-
+   * agnostic primitive (see createGroup). Exposed on the adapter as
+   * `updateGroupMembers`.
+   *
+   * ⚠️ VERIFY ON SERV: signal-cli JSON-RPC `updateGroup` adds via `members` and
+   * removes via `removeMembers` (the `-m`/`-r` CLI flags). `members` is
+   * confirmed (create_group works); `removeMembers` is the standard plural —
+   * confirm on first kick (fails loudly otherwise).
+   */
+  async function updateGroupMembers(platformId: string, ops: { add?: string[]; remove?: string[] }): Promise<boolean> {
+    if (!connected || !tcp || !platformId.startsWith('group:')) return false;
+    const add = (ops.add ?? []).filter((m) => typeof m === 'string' && m.length > 0);
+    const remove = (ops.remove ?? []).filter((m) => typeof m === 'string' && m.length > 0);
+    if (add.length === 0 && remove.length === 0) return false;
+    const params: Record<string, unknown> = { groupId: platformId.slice('group:'.length) };
+    if (add.length > 0) params.members = add;
+    if (remove.length > 0) params.removeMembers = remove;
+    if (config.account) params.account = config.account;
+    try {
+      await tcp.rpc('updateGroup', params);
+      log.info('Signal group members updated', { platformId, add: add.length, remove: remove.length });
+      return true;
+    } catch (err) {
+      log.info('Signal: updateGroupMembers failed', { platformId, err: String(err) });
+      return false;
+    }
+  }
+
+  /** Build + insert an inbound notification to the calling agent's session. */
+  function notifyAgent(inDb: Parameters<DeliveryActionHandler>[2], text: string): void {
+    try {
+      insertMessage(inDb, {
+        id: randomUUID(),
+        kind: 'chat',
+        timestamp: new Date().toISOString(),
+        platformId: null,
+        channelType: null,
+        threadId: null,
+        content: JSON.stringify({ text }),
+        processAfter: null,
+        recurrence: null,
+      });
+    } catch (err) {
+      log.info('Signal: agent notify failed', { err: String(err) });
+    }
+  }
+
+  const handleUpdateGroupMembers: DeliveryActionHandler = async (content, _session, inDb) => {
+    const platformId = typeof content.platformId === 'string' ? content.platformId : '';
+    const add = (Array.isArray(content.add) ? content.add : []).filter(
+      (m): m is string => typeof m === 'string' && m.length > 0,
+    );
+    const remove = (Array.isArray(content.remove) ? content.remove : []).filter(
+      (m): m is string => typeof m === 'string' && m.length > 0,
+    );
+    if (!platformId.startsWith('group:')) {
+      notifyAgent(inDb, '⚠️ update_group_members: the target must be a group destination.');
+      return;
+    }
+    if (add.length === 0 && remove.length === 0) {
+      notifyAgent(inDb, '⚠️ update_group_members: specify at least one member to add or remove.');
+      return;
+    }
+    const ok = await updateGroupMembers(platformId, { add, remove });
+    if (!ok) {
+      notifyAgent(inDb, `⚠️ Could not update members of ${platformId} (signal-cli rejected it).`);
+      return;
+    }
+    const parts: string[] = [];
+    if (add.length > 0) parts.push(`added ${add.length}`);
+    if (remove.length > 0) parts.push(`removed ${remove.length}`);
+    notifyAgent(inDb, `✅ Updated group ${platformId}: ${parts.join(', ')}.`);
+  };
+
+  /**
    * LLM-path handler: the agent's `create_group` MCP tool writes a
    * `{ action: 'create_group', name, members }` system message; here on the
    * host we create the Signal group via the primitive above, then auto-wire it
@@ -1861,10 +1936,11 @@ export function createSignalAdapter(config: {
     channelType: 'signal',
     supportsThreads: false,
 
-    // Consumer-agnostic group primitive — see createGroup() above. Exposed here
-    // so a non-LLM host-side consumer can call it directly via the channel
-    // registry, independent of the agent/LLM message loop.
+    // Consumer-agnostic group primitives — see createGroup()/updateGroupMembers()
+    // above. Exposed here so a non-LLM host-side consumer can call them directly
+    // via the channel registry, independent of the agent/LLM message loop.
     createGroup,
+    updateGroupMembers,
 
     async setup(cfg: ChannelSetup): Promise<void> {
       setup = cfg;
@@ -1956,6 +2032,7 @@ export function createSignalAdapter(config: {
       // module load) so the handler closes over the live `tcp`/`config`.
       if (!createGroupActionRegistered) {
         registerDeliveryAction('create_group', handleCreateGroup);
+        registerDeliveryAction('update_group_members', handleUpdateGroupMembers);
         createGroupActionRegistered = true;
       }
     },
