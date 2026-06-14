@@ -370,6 +370,11 @@ function evaluateEngage(
 ): boolean {
   switch (agent.engage_mode) {
     case 'pattern': {
+      // Local fix: a platform-confirmed mention always engages, regardless
+      // of the text pattern — being @-mentioned (or having one's message
+      // reacted to, on adapters that flag it) IS being addressed. Keeps
+      // behavior consistent: addressed-to-the-bot never silently drops.
+      if (isMention) return true;
       const pat = agent.engage_pattern ?? '.';
       if (pat === '.') return true;
       try {

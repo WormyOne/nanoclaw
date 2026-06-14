@@ -95,7 +95,8 @@ function resolveRouting(
 export const sendMessage: McpToolDefinition = {
   tool: {
     name: 'send_message',
-    description: 'Send a message to a named destination. If you have only one destination, you can omit `to`.',
+    description:
+      'Send a message to a named destination. If you have only one destination, you can omit `to`. Pass `replyTo` to quote-reply to a specific message (quoting is only possible via this tool). This call IS a full delivery — do not also emit a `<message>` block with the same content, or it will be sent twice.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -104,6 +105,10 @@ export const sendMessage: McpToolDefinition = {
           description: 'Destination name (e.g., "family", "worker-1"). Optional if you have only one destination.',
         },
         text: { type: 'string', description: 'Message content' },
+        replyTo: {
+          type: 'integer',
+          description: 'Optional message ID (the numeric #N id shown in messages) to quote-reply to',
+        },
       },
       required: ['text'],
     },
@@ -115,6 +120,23 @@ export const sendMessage: McpToolDefinition = {
     const routing = resolveRouting(args.to as string | undefined);
     if ('error' in routing) return err(routing.error);
 
+    // Quote-reply: accept BOTH id forms the agent encounters — small numbers
+    // are NanoClaw seq ids (resolved via the delivered table), 13-digit
+    // values are platform message ids (Signal timestamps) exactly as shown
+    // in reaction notifications. Adapters that support quoting (signal)
+    // render it; others ignore the field.
+    let replyTo: { messageId: string } | undefined;
+    if (args.replyTo !== undefined) {
+      const raw = Number(args.replyTo);
+      if (raw >= 1e12) {
+        replyTo = { messageId: String(raw) };
+      } else {
+        const rPlatformId = raw ? getMessageIdBySeq(raw) : null;
+        if (!rPlatformId) return err(`replyTo message #${args.replyTo} not found`);
+        replyTo = { messageId: rPlatformId };
+      }
+    }
+
     const id = generateId();
     const seq = writeMessageOut({
       id,
@@ -123,7 +145,7 @@ export const sendMessage: McpToolDefinition = {
       platform_id: routing.platform_id,
       channel_type: routing.channel_type,
       thread_id: routing.thread_id,
-      content: JSON.stringify({ text }),
+      content: JSON.stringify({ text, ...(replyTo ? { replyTo } : {}) }),
     });
 
     log(`send_message: #${seq} → ${routing.resolvedName}`);
@@ -237,6 +259,26 @@ export const addReaction: McpToolDefinition = {
     const emoji = args.emoji as string;
     if (!seq || !emoji) return err('messageId and emoji are required');
 
+    // Same dual-id handling as send_message's replyTo: 13-digit values are
+    // platform (Signal timestamp) ids straight from reaction notifications.
+    if (seq >= 1e12) {
+      const routing = getSessionRouting();
+      if (!routing || !routing.channel_type || !routing.platform_id) {
+        return err('Cannot determine destination for platform-id reaction');
+      }
+      const id = generateId();
+      writeMessageOut({
+        id,
+        kind: 'chat',
+        platform_id: routing.platform_id,
+        channel_type: routing.channel_type,
+        thread_id: routing.thread_id,
+        content: JSON.stringify({ operation: 'reaction', messageId: String(seq), emoji }),
+      });
+      log(`add_reaction: platform-id ${seq} → ${emoji}`);
+      return ok(`Reaction queued for message ${seq}`);
+    }
+
     const platformId = getMessageIdBySeq(seq);
     if (!platformId) return err(`Message #${seq} not found`);
 
@@ -260,4 +302,58 @@ export const addReaction: McpToolDefinition = {
   },
 };
 
-registerTools([sendMessage, sendFile, editMessage, addReaction]);
+export const setTyping: McpToolDefinition = {
+  tool: {
+    name: 'set_typing',
+    description:
+      'Keep the "typing…/writing…" indicator alive in the current conversation while a longer task runs. ' +
+      'The platform clears the indicator a few seconds after your turn ends, so when you kick off a slow ' +
+      'operation (e.g. start a background script that creates a file and summarises it) and then end your ' +
+      'turn, call set_typing({ active: true }) first — the host keeps re-firing the indicator until your ' +
+      'next message is delivered or a safety timeout elapses. A DETACHED background script cannot call MCP ' +
+      'tools (those only run during your turn); from inside such a script run `nano-typing on` (and ' +
+      '`nano-typing off` when done) instead. Call set_typing({ active: false }) to stop early. No-op on ' +
+      'channels without a typing indicator.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        active: { type: 'boolean', description: 'true = keep the indicator alive; false = stop it now' },
+        ttlSeconds: {
+          type: 'integer',
+          description: 'Optional safety cap in seconds before the indicator auto-stops (default 300, max 600)',
+        },
+      },
+      required: ['active'],
+    },
+  },
+  async handler(args) {
+    const active = args.active as boolean;
+    const session = getSessionRouting();
+    if (!session.channel_type || !session.platform_id) {
+      // No routable conversation (agent-shared / CLI / internal) — nothing to show.
+      return ok('No typing indicator for this session (no channel routing).');
+    }
+
+    const content: Record<string, unknown> = {
+      action: 'typing',
+      state: active ? 'on' : 'off',
+      channelType: session.channel_type,
+      platformId: session.platform_id,
+      threadId: session.thread_id,
+    };
+    if (active && typeof args.ttlSeconds === 'number') {
+      content.ttlMs = Math.round(args.ttlSeconds * 1000);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify(content),
+    });
+
+    log(`set_typing: ${active ? 'on' : 'off'}`);
+    return ok(active ? 'Typing indicator kept alive.' : 'Typing indicator stopped.');
+  },
+};
+
+registerTools([sendMessage, sendFile, editMessage, addReaction, setTyping]);

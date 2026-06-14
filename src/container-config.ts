@@ -43,6 +43,10 @@ export interface ContainerConfig {
   maxMessagesPerPrompt?: number;
   model?: string;
   effort?: string;
+  /** Extra docker -e vars, merged from groups/<folder>/container.local.json. */
+  env?: Record<string, string>;
+  /** Hosts resolved to 0.0.0.0 in-container, merged from container.local.json. */
+  blockedHosts?: string[];
 }
 
 /** Build a `ContainerConfig` from a DB row + agent group identity. */
@@ -79,6 +83,20 @@ export function materializeContainerJson(agentGroupId: string): ContainerConfig 
   if (!row) throw new Error(`Container config not found for agent group: ${agentGroupId}`);
 
   const config = configFromDb(row, group);
+
+  // Merge local overrides (env, blockedHosts) from container.local.json —
+  // a sibling file the DB materialization must not clobber. Same idiom as
+  // CLAUDE.local.md: operator-owned, survives wizard/DB updates. Used e.g.
+  // to route a group to a local Ollama endpoint.
+  const localPath = path.join(GROUPS_DIR, group.folder, 'container.local.json');
+  if (fs.existsSync(localPath)) {
+    const local = JSON.parse(fs.readFileSync(localPath, 'utf-8')) as {
+      env?: Record<string, string>;
+      blockedHosts?: string[];
+    };
+    if (local.env) config.env = { ...config.env, ...local.env };
+    if (local.blockedHosts) config.blockedHosts = [...(config.blockedHosts ?? []), ...local.blockedHosts];
+  }
 
   const p = path.join(GROUPS_DIR, group.folder, 'container.json');
   const dir = path.dirname(p);

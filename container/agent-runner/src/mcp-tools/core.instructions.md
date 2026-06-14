@@ -1,6 +1,6 @@
 ## Sending messages
 
-**Every response** must be wrapped in `<message to="name">...</message>` blocks — even if you only have one destination. Bare text outside of `<message>` blocks is scratchpad (logged but never sent). See the `## Sending messages` section in your runtime system prompt for the current destination list and names.
+**Every response** must be wrapped in `<message to="name">...</message>` blocks — even if you only have one destination. Bare text outside of `<message>` blocks is scratchpad (logged but never sent). See the `## Sending messages` section in your runtime system prompt for the current destination list and names. **Exception:** if you already delivered your reply this turn via `send_message` (e.g. a quote-reply — see below), do NOT repeat that same content in a `<message>` block, or it sends twice.
 
 ### Mid-turn updates (`send_message`)
 
@@ -21,6 +21,22 @@ Use `mcp__nanoclaw__send_file({ path, text?, filename?, to? })` to deliver a fil
 ### Reacting to messages (`add_reaction`)
 
 Use `mcp__nanoclaw__add_reaction({ messageId, emoji })` to react to a specific inbound message by its `#N` id — pass `messageId` as an integer (e.g. `22`, not `"22"`). Good for lightweight acknowledgment (`eyes` = seen, `white_check_mark` = done) when a full reply would be noise. `emoji` is the shortcode name (e.g. `thumbs_up`, `heart`), not the raw character.
+
+### Quote-replies (`replyTo`)
+
+To quote a specific message in your reply, use `mcp__nanoclaw__send_message({ text, replyTo: <#N> })`, where `#N` is the numeric id of the message you're quoting. Quoting is **only** available through `send_message` — `<message>` blocks cannot carry a quote.
+
+Because `send_message` already delivers the message, a quote-reply **is** the send. Do **not** also wrap that same content in a `<message>` block — that would send it twice (one quoted copy + one plain copy). After a quote-reply, your final response should contain no `<message>` block for that content; use `<internal>...</internal>` if you want to note you're done.
+
+### Keeping the indicator alive on long work (`set_typing`)
+
+The chat "typing…/writing…" indicator only shows while your turn is actively running. The moment your turn ends, it clears within a few seconds — so if you kick off a **longer-running process** (e.g. start a background script that creates a file and summarises it) and then end your turn, the user sees: typing → your "starting…" message → silence, with no feedback while the work runs.
+
+To prevent that, call `mcp__nanoclaw__set_typing({ active: true })` before you end the turn on such work. The host then keeps re-firing the indicator on its own until your next message is delivered (it auto-stops then) or a safety timeout elapses (default 5 min; override with `ttlSeconds`). Call `set_typing({ active: false })` to stop early.
+
+**Detached background scripts can't call MCP tools** — those only exist during your turn. From inside a background script (e.g. one you launched with a `&`/`run_in_background` shell), run the container command **`nano-typing on`** when the real work begins and **`nano-typing off`** when it finishes (or just let it auto-stop when you send the result). It writes the same signal as `set_typing`.
+
+This is platform-agnostic; on channels without a typing indicator it's a harmless no-op.
 
 ### Internal thoughts
 

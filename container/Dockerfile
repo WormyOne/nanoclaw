@@ -115,6 +115,12 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
 RUN printf '#!/bin/sh\nexec bun /app/src/cli/ncl.ts "$@"\n' > /usr/local/bin/ncl && \
     chmod +x /usr/local/bin/ncl
 
+# ---- nano-typing CLI wrapper --------------------------------------------------
+# Lets a detached background script keep the typing indicator alive (MCP tools
+# only work in-turn). Actual script is mounted at /app/src/cli/typing.ts.
+RUN printf '#!/bin/sh\nexec bun /app/src/cli/typing.ts "$@"\n' > /usr/local/bin/nano-typing && \
+    chmod +x /usr/local/bin/nano-typing
+
 # ---- Entrypoint --------------------------------------------------------------
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh

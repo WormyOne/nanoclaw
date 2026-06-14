@@ -442,6 +442,23 @@ async function buildContainerArgs(
     args.push(...hostGatewayArgs());
   }
 
+  // Per-agent-group env overrides — pushed after the OneCLI gateway env so
+  // they win (docker keeps the last value for duplicate -e keys). Used e.g.
+  // to route a group to a local Ollama endpoint (ANTHROPIC_BASE_URL + NO_PROXY).
+  if (containerConfig.env) {
+    for (const [key, value] of Object.entries(containerConfig.env)) {
+      args.push('-e', `${key}=${value}`);
+    }
+  }
+
+  // Blocked hosts resolve to 0.0.0.0 so they are unreachable in-container
+  // (e.g. api.anthropic.com on Ollama-routed groups, preventing accidental spend).
+  if (containerConfig.blockedHosts) {
+    for (const host of containerConfig.blockedHosts) {
+      args.push('--add-host', `${host}:0.0.0.0`);
+    }
+  }
+
   // User mapping
   const hostUid = process.getuid?.();
   const hostGid = process.getgid?.();

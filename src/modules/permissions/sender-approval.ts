@@ -88,7 +88,9 @@ export async function requestSenderApproval(input: RequestSenderApprovalInput): 
 
   const approvalId = generateId();
   const senderDisplay = senderName && senderName.length > 0 ? senderName : senderIdentity;
-  const originName = originMg?.name ?? `a ${originChannelType} channel`;
+  // `||` not `??`: messaging-group names can be empty strings (metadata not
+  // yet discovered), which produced cards saying "…in . Allow?".
+  const originName = originMg?.name || `a ${originChannelType} channel`;
 
   const title = '👤 New sender';
   const question = `${senderDisplay} wants to talk to your agent in ${originName}. Allow?`;

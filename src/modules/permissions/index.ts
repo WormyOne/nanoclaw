@@ -17,7 +17,8 @@
  */
 import { recordDroppedMessage } from '../../db/dropped-messages.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
-import { createMessagingGroupAgent, setMessagingGroupDeniedAt } from '../../db/messaging-groups.js';
+import { createMessagingGroupAgent, getMessagingGroup, setMessagingGroupDeniedAt } from '../../db/messaging-groups.js';
+import { createDestination, hasDestination, normalizeName } from '../agent-to-agent/db/agent-destinations.js';
 import {
   routeInbound,
   setAccessGate,
@@ -467,7 +468,11 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
     return true;
   }
 
-  const isGroup = event.threadId !== null;
+  // Local fix: group-ness from the messaging_groups row (set by the adapter's
+  // isGroup flag), not threadId — non-threaded platforms (signal, whatsapp)
+  // always pass threadId=null even for group chats.
+  const mgRow = getMessagingGroup(row.messaging_group_id);
+  const isGroup = (mgRow?.is_group ?? 0) === 1 || event.threadId !== null;
   const engageMode: MessagingGroupAgent['engage_mode'] = isGroup ? 'mention-sticky' : 'pattern';
   const engagePattern = isGroup ? null : '.';
 
@@ -491,6 +496,28 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
     engageMode,
     approverId,
   });
+
+  // Local fix: the pairing flows create an agent destination alongside the
+  // wiring; this approval path didn't, leaving the agent unable to address
+  // the newly connected channel (its replies fell back to whatever
+  // destination it already had — observed as group replies landing in the
+  // owner DM).
+  if (!hasDestination(targetAgentGroupId, 'channel', row.messaging_group_id)) {
+    try {
+      createDestination({
+        agent_group_id: targetAgentGroupId,
+        local_name: normalizeName(mgRow?.name ?? row.messaging_group_id),
+        target_type: 'channel',
+        target_id: row.messaging_group_id,
+        created_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      log.warn('Channel registration: destination create failed (name collision?)', {
+        messagingGroupId: row.messaging_group_id,
+        err: String(err),
+      });
+    }
+  }
 
   const senderUserId = extractAndUpsertUser(event);
   if (senderUserId) {
@@ -567,7 +594,10 @@ setMessageInterceptor(async (event: InboundEvent): Promise<boolean> => {
     return true;
   }
 
-  const isGroup = originalEvent.threadId !== null;
+  // Local fix (same as the connect-existing path): group-ness from the DB
+  // row, not threadId — non-threaded platforms pass threadId=null for groups.
+  const newAgentMgRow = getMessagingGroup(row.messaging_group_id);
+  const isGroup = (newAgentMgRow?.is_group ?? 0) === 1 || originalEvent.threadId !== null;
   const engageMode: MessagingGroupAgent['engage_mode'] = isGroup ? 'mention-sticky' : 'pattern';
   const engagePattern = isGroup ? null : '.';
 

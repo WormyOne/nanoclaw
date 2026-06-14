@@ -44,6 +44,26 @@ const HEARTBEAT_FRESH_MS = 6000;
  */
 const POST_DELIVERY_PAUSE_MS = 10000;
 
+/**
+ * Default safety cap for an explicit keepalive (see startTypingKeepalive).
+ * A long-running BACKGROUND process — decoupled from the agent's LLM turn,
+ * so the heartbeat is stale — can keep the indicator alive only this long
+ * before it auto-expires. Long enough for typical "create a file and
+ * summarise" work, short enough that a silently-dead background script
+ * can't leave the indicator stuck on. Callers may pass a smaller ttl.
+ */
+const KEEPALIVE_DEFAULT_MS = 5 * 60_000;
+/** Hard ceiling on any caller-supplied keepalive ttl. */
+const KEEPALIVE_MAX_MS = 10 * 60_000;
+/**
+ * Grace after arming a keepalive during which a delivered message does NOT end
+ * it. Covers the in-turn case: the agent calls set_typing(on) mid-turn, then
+ * its own "starting…" ack is delivered ~immediately after — that ack must not
+ * cancel the keepalive it just armed. The actual RESULT lands much later (the
+ * whole point is the work is long-running), well outside this window.
+ */
+const KEEPALIVE_ARM_GUARD_MS = 3000;
+
 interface TypingAdapter {
   setTyping?(channelType: string, platformId: string, threadId: string | null): Promise<void>;
 }
@@ -56,6 +76,8 @@ interface TypingTarget {
   interval: NodeJS.Timeout;
   startedAt: number;
   pausedUntil: number; // epoch ms; 0 = not paused
+  keepaliveUntil: number; // epoch ms; while > now, fire regardless of heartbeat. 0 = off
+  keepaliveArmedAt: number; // epoch ms the current keepalive was (re)armed; 0 = never
 }
 
 let adapter: TypingAdapter | null = null;
@@ -90,6 +112,68 @@ function isHeartbeatFresh(agentGroupId: string, sessionId: string): boolean {
   }
 }
 
+/**
+ * One refresh tick for a session. Decides whether to (re)fire the typing
+ * indicator or to stop the refresher entirely. Shared by the heartbeat-gated
+ * refresher (startTypingRefresh) and the explicit keepalive
+ * (startTypingKeepalive).
+ */
+function tick(sessionId: string): void {
+  const entry = typingRefreshers.get(sessionId);
+  if (!entry) return; // stopped externally since this tick was scheduled
+
+  // Inside a post-delivery pause: skip setTyping but keep the interval
+  // running so we resume automatically once the pause expires.
+  if (entry.pausedUntil > Date.now()) return;
+
+  const now = Date.now();
+
+  // Explicit keepalive wins over the heartbeat gate: a long-running
+  // background process has a stale heartbeat by definition, so honour the
+  // caller's TTL instead of the working-floor check.
+  if (entry.keepaliveUntil > now) {
+    triggerTyping(entry.channelType, entry.platformId, entry.threadId).catch(() => {});
+    return;
+  }
+
+  const withinGrace = now - entry.startedAt < TYPING_GRACE_MS;
+  if (withinGrace || isHeartbeatFresh(entry.agentGroupId, sessionId)) {
+    triggerTyping(entry.channelType, entry.platformId, entry.threadId).catch(() => {});
+    return;
+  }
+
+  // Out of grace, keepalive expired, AND heartbeat stale — agent is idle,
+  // stop refreshing.
+  clearInterval(entry.interval);
+  typingRefreshers.delete(sessionId);
+}
+
+/** Create a fresh refresher entry with its own interval. */
+function createRefresher(
+  sessionId: string,
+  agentGroupId: string,
+  channelType: string,
+  platformId: string,
+  threadId: string | null,
+  keepaliveUntil: number,
+): void {
+  triggerTyping(channelType, platformId, threadId).catch(() => {});
+  const interval = setInterval(() => tick(sessionId), TYPING_REFRESH_MS);
+  // unref so a stale refresher can't hold the event loop alive.
+  interval.unref();
+  typingRefreshers.set(sessionId, {
+    agentGroupId,
+    channelType,
+    platformId,
+    threadId,
+    interval,
+    startedAt: Date.now(),
+    pausedUntil: 0,
+    keepaliveUntil,
+    keepaliveArmedAt: keepaliveUntil > 0 ? Date.now() : 0,
+  });
+}
+
 export function startTypingRefresh(
   sessionId: string,
   agentGroupId: string,
@@ -110,39 +194,53 @@ export function startTypingRefresh(
     return;
   }
 
-  // Immediate tick + periodic refresh.
-  triggerTyping(channelType, platformId, threadId).catch(() => {});
-  const startedAt = Date.now();
-  const interval = setInterval(() => {
-    const entry = typingRefreshers.get(sessionId);
-    if (!entry) return; // stopped externally since this tick was scheduled
+  createRefresher(sessionId, agentGroupId, channelType, platformId, threadId, 0);
+}
 
-    // Inside a post-delivery pause: skip setTyping but keep the
-    // interval running so we resume automatically once the pause
-    // expires.
-    if (entry.pausedUntil > Date.now()) return;
+/**
+ * Explicitly keep the typing indicator alive for up to `ttlMs`, regardless of
+ * heartbeat freshness. This is the path for work that outlives the agent's LLM
+ * turn — e.g. a detached background script that signals "still working" via a
+ * `typing` outbound message. The indicator stops on the next user-facing
+ * message (endTypingKeepalive, called from delivery), an explicit `off`, or
+ * the TTL, whichever comes first.
+ */
+export function startTypingKeepalive(
+  sessionId: string,
+  agentGroupId: string,
+  channelType: string,
+  platformId: string,
+  threadId: string | null,
+  ttlMs: number = KEEPALIVE_DEFAULT_MS,
+): void {
+  const until = Date.now() + Math.min(Math.max(ttlMs, 0), KEEPALIVE_MAX_MS);
+  const existing = typingRefreshers.get(sessionId);
+  if (existing) {
+    existing.keepaliveUntil = until;
+    existing.keepaliveArmedAt = Date.now();
+    existing.pausedUntil = 0; // a fresh "still working" beat overrides any post-delivery pause
+    existing.channelType = channelType;
+    existing.platformId = platformId;
+    existing.threadId = threadId;
+    triggerTyping(channelType, platformId, threadId).catch(() => {});
+    return;
+  }
+  createRefresher(sessionId, agentGroupId, channelType, platformId, threadId, until);
+}
 
-    const withinGrace = Date.now() - entry.startedAt < TYPING_GRACE_MS;
-    if (withinGrace || isHeartbeatFresh(entry.agentGroupId, sessionId)) {
-      triggerTyping(entry.channelType, entry.platformId, entry.threadId).catch(() => {});
-      return;
-    }
-
-    // Out of grace AND heartbeat stale — agent is idle, stop refreshing.
-    clearInterval(entry.interval);
-    typingRefreshers.delete(sessionId);
-  }, TYPING_REFRESH_MS);
-  // unref so a stale refresher can't hold the event loop alive.
-  interval.unref();
-  typingRefreshers.set(sessionId, {
-    agentGroupId,
-    channelType,
-    platformId,
-    threadId,
-    interval,
-    startedAt,
-    pausedUntil: 0,
-  });
+/**
+ * Clear keepalive mode for a session (without touching a heartbeat-gated
+ * refresher). Called when a user-facing message is delivered — the result
+ * has landed, so the "still working" indicator should wind down. No-op if no
+ * refresher is active.
+ */
+export function endTypingKeepalive(sessionId: string): void {
+  const entry = typingRefreshers.get(sessionId);
+  if (!entry || entry.keepaliveUntil === 0) return;
+  // Ignore the arming turn's own ack — only a message delivered after the
+  // guard window (i.e. the actual result) winds the keepalive down.
+  if (Date.now() - entry.keepaliveArmedAt < KEEPALIVE_ARM_GUARD_MS) return;
+  entry.keepaliveUntil = 0;
 }
 
 /**

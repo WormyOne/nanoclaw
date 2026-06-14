@@ -23,7 +23,12 @@ import {
 import { log } from './log.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { clearOutbox, openInboundDb, openOutboundDb, readOutboxFiles } from './session-manager.js';
-import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
+import {
+  endTypingKeepalive,
+  pauseTypingRefreshAfterDelivery,
+  setTypingAdapter,
+  startTypingKeepalive,
+} from './modules/typing/index.js';
 import type { OutboundFile } from './channels/adapter.js';
 import type { Session } from './types.js';
 
@@ -201,6 +206,9 @@ async function drainSession(session: Session): Promise<void> {
         // shouldn't get a gap in their typing indicator for them.
         if (msg.kind !== 'system' && msg.channel_type !== 'agent') {
           pauseTypingRefreshAfterDelivery(session.id);
+          // A real reply landed — wind down any "still working" keepalive a
+          // long-running background process had armed (the result is here).
+          endTypingKeepalive(session.id);
         }
       } catch (err) {
         const attempts = (deliveryAttempts.get(msg.id) ?? 0) + 1;
@@ -414,6 +422,28 @@ async function handleSystemAction(
 ): Promise<void> {
   const action = content.action as string;
   log.info('System action from agent', { sessionId: session.id, action });
+
+  // Typing keepalive — a default-module action handled inline (typing lives in
+  // src/modules/typing and is imported directly, not via the registry). Lets a
+  // long-running BACKGROUND process keep the "writing…" indicator alive past
+  // the LLM turn that spawned it: the agent (or a detached script) writes a
+  // `{ action: 'typing', state }` system message; we arm/clear the keepalive.
+  if (action === 'typing') {
+    if (content.state === 'off') {
+      endTypingKeepalive(session.id);
+      return;
+    }
+    const channelType = content.channelType as string | undefined;
+    const platformId = content.platformId as string | undefined;
+    if (!channelType || !platformId) {
+      log.warn('typing action missing channelType/platformId', { sessionId: session.id });
+      return;
+    }
+    const threadId = (content.threadId as string | null | undefined) ?? null;
+    const ttlMs = typeof content.ttlMs === 'number' ? content.ttlMs : undefined;
+    startTypingKeepalive(session.id, session.agent_group_id, channelType, platformId, threadId, ttlMs);
+    return;
+  }
 
   const registered = actionHandlers.get(action);
   if (registered) {
