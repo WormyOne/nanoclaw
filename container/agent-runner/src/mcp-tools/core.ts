@@ -356,4 +356,43 @@ export const setTyping: McpToolDefinition = {
   },
 };
 
-registerTools([sendMessage, sendFile, editMessage, addReaction, setTyping]);
+export const createGroup: McpToolDefinition = {
+  tool: {
+    name: 'create_group',
+    description:
+      'Create a new group chat on the current platform with you (the bot) as admin, and wire it to you so ' +
+      'you can message it. Provide a `name` and optionally a list of `members` (platform identifiers, e.g. ' +
+      'phone numbers like "+15551234567" for Signal). You will receive a follow-up message reporting the ' +
+      'outcome and the new group id. The group becomes addressable as a destination when your session next ' +
+      'spawns. Only supported on group-capable channels (e.g. Signal); a no-op response means the platform ' +
+      'does not support it.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        name: { type: 'string', description: 'Display name for the new group' },
+        members: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional platform identifiers to add (e.g. "+15551234567" for Signal)',
+        },
+      },
+      required: ['name'],
+    },
+  },
+  async handler(args) {
+    const name = (args.name as string)?.trim();
+    if (!name) return err('name is required');
+    const members = Array.isArray(args.members) ? (args.members as unknown[]).filter((m) => typeof m === 'string') : [];
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({ action: 'create_group', name, members }),
+    });
+
+    log(`create_group: "${name}" (${members.length} members)`);
+    return ok(`Group "${name}" creation queued — you'll get a follow-up message with the result.`);
+  },
+};
+
+registerTools([sendMessage, sendFile, editMessage, addReaction, setTyping, createGroup]);

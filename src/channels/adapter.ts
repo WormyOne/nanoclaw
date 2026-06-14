@@ -138,6 +138,16 @@ export interface ChannelAdapter {
   resolveChannelName?(platformId: string): Promise<string | null>;
 
   /**
+   * Create a group/channel on the platform, returning its native id (without
+   * any `group:` style prefix), or null on failure. A consumer-agnostic group
+   * primitive: callable by the LLM agent path AND by a future non-LLM,
+   * comms-free bot that only programmatically creates/configures channels.
+   * The creating bot account is expected to become an admin where the platform
+   * supports it. Only implemented by group-capable adapters (e.g. Signal).
+   */
+  createGroup?(name: string, members?: string[]): Promise<string | null>;
+
+  /**
    * Subscribe the bot to a thread so follow-up messages route via the
    * platform's "subscribed message" path (onSubscribedMessage in Chat SDK).
    * Called by the router when a mention-sticky wiring first engages in a

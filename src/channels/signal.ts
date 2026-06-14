@@ -16,12 +16,18 @@ import { join } from 'node:path';
 import type { ChannelAdapter, ChannelSetup, InboundMessage, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import { DATA_DIR, GROUPS_DIR } from '../config.js';
+import { randomUUID } from 'node:crypto';
+
 import { getAgentGroup } from '../db/agent-groups.js';
 import {
+  createMessagingGroup,
+  createMessagingGroupAgent,
   getMessagingGroupAgents,
   getMessagingGroupByPlatform,
   getMessagingGroupsByChannel,
 } from '../db/messaging-groups.js';
+import { insertMessage } from '../db/session-db.js';
+import { registerDeliveryAction, type DeliveryActionHandler } from '../delivery.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 
@@ -658,6 +664,10 @@ function parseSignalStyles(input: string): StyledText {
  * channelType is always "signal". The router combines channelType + platformId
  * to look up or create the messaging_group.
  */
+// One signal adapter owns the daemon per process; guard the global delivery-action
+// registration so a reconnect (setup re-run) doesn't re-register the handler.
+let createGroupActionRegistered = false;
+
 export function createSignalAdapter(config: {
   cliPath: string;
   account: string;
@@ -1496,6 +1506,132 @@ export function createSignalAdapter(config: {
     }
   }
 
+  // -- group ops (consumer-agnostic primitives) --
+
+  /**
+   * Create a new Signal group and return its groupId (the bare id, not the
+   * `group:` platformId). The creating account (this bot) is automatically a
+   * member and admin — that is signal-cli/Signal behavior, no extra call.
+   *
+   * Deliberately a plain primitive with NO LLM/agent coupling: the agent path
+   * (create_group delivery action below) is just one caller. A future
+   * **non-LLM** Signal consumer — a bot that programmatically creates/configures
+   * channels without processing their comms — can call this (or the Signal
+   * Gateway equivalent) directly. Exposed on the adapter object as `createGroup`.
+   *
+   * ⚠️ VERIFY ON SERV: signal-cli's `updateGroup` creates a group when given a
+   * `name` and no `groupId`, returning the new id. The exact return shape /
+   * field name (`groupId` vs nested) must be confirmed against the running
+   * signal-cli (read UpdateGroupCommand / Json output in source) before relying
+   * on this in production — signal-cli field names are not guessable.
+   */
+  async function createGroup(name: string, members: string[] = []): Promise<string | null> {
+    if (!connected || !tcp) return null;
+    const params: Record<string, unknown> = { name };
+    if (members.length > 0) params.members = members;
+    if (config.account) params.account = config.account;
+    try {
+      const res = (await tcp.rpc('updateGroup', params)) as { groupId?: string; id?: string } | string | undefined;
+      const groupId = typeof res === 'string' ? res : (res?.groupId ?? res?.id);
+      if (!groupId) {
+        log.info('Signal: createGroup returned no groupId', { name, res: JSON.stringify(res) });
+        return null;
+      }
+      log.info('Signal group created', { name, groupId, members: members.length });
+      return groupId;
+    } catch (err) {
+      log.info('Signal: createGroup failed', { name, err: String(err) });
+      return null;
+    }
+  }
+
+  /**
+   * LLM-path handler: the agent's `create_group` MCP tool writes a
+   * `{ action: 'create_group', name, members }` system message; here on the
+   * host we create the Signal group via the primitive above, then auto-wire it
+   * to the calling agent group (messaging_group + wiring; the wiring helper
+   * also creates the addressing destination) and notify the agent of the
+   * outcome via an inbound message — so it never confabulates success.
+   */
+  const handleCreateGroup: DeliveryActionHandler = async (content, session, inDb) => {
+    const notify = (text: string): void => {
+      try {
+        insertMessage(inDb, {
+          id: randomUUID(),
+          kind: 'chat',
+          timestamp: new Date().toISOString(),
+          platformId: null,
+          channelType: null,
+          threadId: null,
+          content: JSON.stringify({ text }),
+          processAfter: null,
+          recurrence: null,
+        });
+      } catch (err) {
+        log.info('Signal: create_group notify failed', { err: String(err) });
+      }
+    };
+
+    const name = typeof content.name === 'string' ? content.name.trim() : '';
+    const members = (Array.isArray(content.members) ? content.members : []).filter(
+      (m): m is string => typeof m === 'string' && m.length > 0,
+    );
+    if (!name) {
+      notify('⚠️ create_group failed: a group name is required.');
+      return;
+    }
+
+    const groupId = await createGroup(name, members);
+    if (!groupId) {
+      notify(`⚠️ Could not create Signal group "${name}" — signal-cli rejected it or returned no group id.`);
+      return;
+    }
+
+    const platformId = `group:${groupId}`;
+    const now = new Date().toISOString();
+    let mg = getMessagingGroupByPlatform('signal', platformId);
+    if (!mg) {
+      createMessagingGroup({
+        id: randomUUID(),
+        channel_type: 'signal',
+        platform_id: platformId,
+        name,
+        is_group: 1,
+        unknown_sender_policy: 'request_approval',
+        created_at: now,
+      });
+      mg = getMessagingGroupByPlatform('signal', platformId);
+    }
+    if (!mg) {
+      notify(`⚠️ Created Signal group "${name}" (${platformId}) but failed to register it for wiring.`);
+      return;
+    }
+
+    // Wire to the calling agent group (idempotent). createMessagingGroupAgent
+    // also creates the agent_destinations row used to address the group.
+    const alreadyWired = getMessagingGroupAgents(mg.id).some((w) => w.agent_group_id === session.agent_group_id);
+    if (!alreadyWired) {
+      createMessagingGroupAgent({
+        id: randomUUID(),
+        messaging_group_id: mg.id,
+        agent_group_id: session.agent_group_id,
+        engage_mode: 'mention-sticky',
+        engage_pattern: null,
+        sender_scope: 'known',
+        ignored_message_policy: 'accumulate',
+        session_mode: 'shared',
+        priority: 0,
+        created_at: now,
+      });
+    }
+
+    log.info('Signal group created + wired', { name, platformId, agentGroupId: session.agent_group_id });
+    notify(
+      `✅ Created Signal group "${name}" (${platformId}) with you as admin and wired it to you. ` +
+        `It becomes addressable as a destination when your session next spawns (destinations materialize at spawn).`,
+    );
+  };
+
   // -- send helpers --
 
   async function sendReadReceipt(sender: string, timestamp?: number): Promise<void> {
@@ -1725,6 +1861,11 @@ export function createSignalAdapter(config: {
     channelType: 'signal',
     supportsThreads: false,
 
+    // Consumer-agnostic group primitive — see createGroup() above. Exposed here
+    // so a non-LLM host-side consumer can call it directly via the channel
+    // registry, independent of the agent/LLM message loop.
+    createGroup,
+
     async setup(cfg: ChannelSetup): Promise<void> {
       setup = cfg;
 
@@ -1810,6 +1951,13 @@ export function createSignalAdapter(config: {
       // agents — written now and refreshed periodically.
       void writeSignalDirectory();
       directoryTimer = setInterval(() => void writeSignalDirectory(), 10 * 60 * 1000);
+
+      // Register the LLM-path group-create action once. Registered here (not at
+      // module load) so the handler closes over the live `tcp`/`config`.
+      if (!createGroupActionRegistered) {
+        registerDeliveryAction('create_group', handleCreateGroup);
+        createGroupActionRegistered = true;
+      }
     },
 
     async teardown(): Promise<void> {
