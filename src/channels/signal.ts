@@ -680,6 +680,9 @@ export function createSignalAdapter(config: {
   // Set these to pull attachment bytes out via `docker cp`.
   attachmentContainer?: string;
   attachmentContainerDir?: string;
+  // Local whisper-asr sidecar endpoint for inbound voice-note transcription
+  // (e.g. http://127.0.0.1:9000/asr). Unset → voice notes surface as a file.
+  whisperUrl?: string;
 }): ChannelAdapter {
   let daemon: DaemonHandle | null = null;
   let tcp: SignalTcpClient | null = null;
@@ -965,6 +968,62 @@ export function createSignalAdapter(config: {
     }
     // Path inside the container (group folder mounts at /workspace/agent).
     return copied ? `/workspace/agent/incoming/${staged}` : null;
+  }
+
+  /**
+   * Transcribe an inbound voice note via the local whisper-asr sidecar
+   * (WHISPER_URL, e.g. http://127.0.0.1:9000/asr). Pulls the audio bytes onto
+   * the host (docker cp out of the containerized daemon, or the local data dir
+   * for a host daemon) and POSTs them — the sidecar decodes (ffmpeg) and
+   * transcribes (faster-whisper). Returns the text, or null when no sidecar is
+   * configured / it fails (caller then falls back to surfacing the file).
+   */
+  async function transcribeVoiceNote(attachmentId: string, filename?: string): Promise<string | null> {
+    const url = config.whisperUrl;
+    if (!url) return null;
+
+    let hostPath: string | null = null;
+    let cleanup: string | null = null;
+    const local = join(config.signalDataDir, 'attachments', attachmentId);
+    if (existsSync(local)) {
+      hostPath = local;
+    } else if (config.attachmentContainer) {
+      const containerPath = `${config.attachmentContainerDir ?? '/var/lib/signal-cli'}/attachments/${attachmentId}`;
+      const tmp = join(tmpdir(), `signal-stt-${attachmentId}`);
+      try {
+        execFileSync('docker', ['cp', `${config.attachmentContainer}:${containerPath}`, tmp], { stdio: 'ignore' });
+        hostPath = tmp;
+        cleanup = tmp;
+      } catch (err) {
+        log.info('Signal: STT docker cp failed', { attachmentId, err: String(err) });
+      }
+    }
+    if (!hostPath) return null;
+
+    try {
+      const bytes = readFileSync(hostPath);
+      const form = new FormData();
+      form.append('audio_file', new Blob([bytes]), filename || `${attachmentId}.ogg`);
+      const endpoint = `${url}${url.includes('?') ? '&' : '?'}encode=true&task=transcribe&output=txt`;
+      const res = await fetch(endpoint, { method: 'POST', body: form });
+      if (!res.ok) {
+        log.info('Signal: whisper sidecar non-ok response', { status: res.status });
+        return null;
+      }
+      const text = (await res.text()).trim();
+      return text || null;
+    } catch (err) {
+      log.info('Signal: whisper transcription failed', { attachmentId, err: String(err) });
+      return null;
+    } finally {
+      if (cleanup) {
+        try {
+          unlinkSync(cleanup);
+        } catch {
+          /* best-effort */
+        }
+      }
+    }
   }
 
   loadReactionTally();
@@ -1259,16 +1318,24 @@ export function createSignalAdapter(config: {
     // gap the image path's docker-cp fix already closed.) Transcription (STT)
     // is a separate, not-yet-wired concern; the agent gets the audio file.
     if (audioAttachment?.id) {
+      // Stage the audio (so the agent can access the original file) AND try
+      // local STT (whisper sidecar). If transcription works, the spoken words
+      // become the message text; otherwise fall back to surfacing the file.
       const staged = stageAttachmentForChat(platformId, audioAttachment.id, audioAttachment.filename);
-      if (staged) {
+      if (staged) attachmentRefs.push({ path: staged, contentType: audioAttachment.contentType || 'audio/ogg' });
+      const transcript = await transcribeVoiceNote(audioAttachment.id, audioAttachment.filename);
+      if (transcript) {
+        const line = `[Voice note transcript: ${transcript}]`;
+        content = content ? `${content}\n${line}` : line;
+        log.info('Signal: voice transcribed', { platformId, chars: transcript.length });
+      } else if (staged) {
         const voiceLine = `[Voice: ${staged}]`;
         content = content ? `${content}\n${voiceLine}` : voiceLine;
-        attachmentRefs.push({ path: staged, contentType: audioAttachment.contentType || 'audio/ogg' });
-        log.info('Signal: voice attachment staged', { platformId, attachmentId: audioAttachment.id, staged });
+        log.info('Signal: voice staged (no transcript)', { platformId, attachmentId: audioAttachment.id, staged });
       } else {
         const note = '[Voice message — file could not be retrieved]';
         content = content ? `${content}\n${note}` : note;
-        log.info('Signal: voice attachment staging failed', { platformId, attachmentId: audioAttachment.id });
+        log.info('Signal: voice attachment unavailable', { platformId, attachmentId: audioAttachment.id });
       }
     }
 
@@ -2336,6 +2403,7 @@ registerChannelAdapter('signal', {
       'SIGNAL_DATA_DIR',
       'SIGNAL_ATTACHMENT_CONTAINER',
       'SIGNAL_ATTACHMENT_CONTAINER_DIR',
+      'WHISPER_URL',
     ]);
 
     const account = process.env.SIGNAL_ACCOUNT || envVars.SIGNAL_ACCOUNT || '';
@@ -2368,6 +2436,7 @@ registerChannelAdapter('signal', {
       process.env.SIGNAL_ATTACHMENT_CONTAINER || envVars.SIGNAL_ATTACHMENT_CONTAINER || undefined;
     const attachmentContainerDir =
       process.env.SIGNAL_ATTACHMENT_CONTAINER_DIR || envVars.SIGNAL_ATTACHMENT_CONTAINER_DIR || undefined;
+    const whisperUrl = process.env.WHISPER_URL || envVars.WHISPER_URL || undefined;
 
     return createSignalAdapter({
       cliPath,
@@ -2378,6 +2447,7 @@ registerChannelAdapter('signal', {
       signalDataDir,
       attachmentContainer,
       attachmentContainerDir,
+      whisperUrl,
     });
   },
 });
