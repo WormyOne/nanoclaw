@@ -54,6 +54,14 @@ To change a group's properties: `mcp__nanoclaw__update_group({ to, name?, descri
 
 To reply with **spoken audio** instead of (or as well as) text, use `mcp__nanoclaw__send_voice({ text, to? })`. It synthesizes the text locally (Piper TTS) and delivers it as a voice note. Keep it concise — it's read aloud. Use it when the user asks you to "say"/"speak"/"voice" something, or when a short spoken reply is clearly nicer than text.
 
+### Edited messages
+
+When someone edits a message you receive it again, marked `[The sender edited an earlier message …]` with the new text. The original is already earlier in this conversation. Treat an edit as a **delta**, not a fresh message:
+
+- Work out what changed — versus the original, and versus any reply you already gave.
+- Respond **only if the edit materially changes things** (a different question, corrected facts, new constraints, a changed instruction). If it's cosmetic (a typo or rewording that doesn't change your answer), don't repeat yourself — a brief acknowledgement, a reaction, or silence is better.
+- If your earlier reply is now wrong or incomplete *because of* the edit, give the corrected delta and say briefly what changed — don't restate everything.
+
 ### Internal thoughts
 
 Wrap reasoning in `<internal>...</internal>` tags to mark it as scratchpad — logged but not sent.

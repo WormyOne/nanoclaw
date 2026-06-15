@@ -1379,10 +1379,11 @@ export function createSignalAdapter(config: {
     // (e.g. chat not wired to any agent), there's nothing to deliver.
     if (!content.trim() && !dataMessage.quote) return;
 
-    // Edited message: prefix so the agent re-processes the referenced message
-    // with the corrected text rather than treating it as a fresh statement.
+    // Edited message: mark it so the agent treats it as a DELTA against the
+    // original (already in the conversation) and its own prior reply, rather
+    // than a fresh statement. See the "Edited messages" instruction.
     if (editedTargetTs !== undefined) {
-      content = `[Edited message #${editedTargetTs} — new text:] ${content}`;
+      content = `[The sender edited an earlier message — updated version:] ${content}`;
     }
 
     const msg: InboundMessage = {
