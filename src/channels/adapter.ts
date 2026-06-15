@@ -157,6 +157,25 @@ export interface ChannelAdapter {
   updateGroupMembers?(platformId: string, ops: { add?: string[]; remove?: string[] }): Promise<boolean>;
 
   /**
+   * General group mutation — name, description, membership, admin roles, bans —
+   * for group-capable adapters. Same consumer-agnostic intent as the other
+   * group primitives. `updateGroupMembers` is a thin convenience over this.
+   */
+  updateGroupSettings?(
+    platformId: string,
+    fields: {
+      name?: string;
+      description?: string;
+      addMembers?: string[];
+      removeMembers?: string[];
+      admins?: string[];
+      removeAdmins?: string[];
+      ban?: string[];
+      unban?: string[];
+    },
+  ): Promise<boolean>;
+
+  /**
    * Subscribe the bot to a thread so follow-up messages route via the
    * platform's "subscribed message" path (onSubscribedMessage in Chat SDK).
    * Called by the router when a mention-sticky wiring first engages in a

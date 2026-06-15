@@ -512,6 +512,76 @@ export const sendVoice: McpToolDefinition = {
   },
 };
 
+export const updateGroup: McpToolDefinition = {
+  tool: {
+    name: 'update_group',
+    description:
+      'Change a group you can message: rename it, set its description, grant/revoke admin, or ban/unban people. ' +
+      '`to` is the group destination name (omit if the current conversation IS the group). Provide any of: ' +
+      '`name`, `description`, `addAdmins`, `removeAdmins`, `ban`, `unban` (the list fields take platform ids, ' +
+      'e.g. phone numbers for Signal). To add/remove ordinary members use `update_group_members` instead. ' +
+      'You get a follow-up message with the outcome. Group-capable channels only (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Group destination name (optional if the current chat is the group)' },
+        name: { type: 'string', description: 'New group name' },
+        description: { type: 'string', description: 'New group description (empty string clears it)' },
+        addAdmins: { type: 'array', items: { type: 'string' }, description: 'Members to promote to admin' },
+        removeAdmins: { type: 'array', items: { type: 'string' }, description: 'Admins to demote' },
+        ban: { type: 'array', items: { type: 'string' }, description: 'People to ban from the group' },
+        unban: { type: 'array', items: { type: 'string' }, description: 'People to unban' },
+      },
+      required: [],
+    },
+  },
+  async handler(args) {
+    const strList = (v: unknown): string[] =>
+      Array.isArray(v) ? (v as unknown[]).filter((x): x is string => typeof x === 'string') : [];
+    const name = typeof args.name === 'string' ? args.name : undefined;
+    const description = typeof args.description === 'string' ? args.description : undefined;
+    const addAdmins = strList(args.addAdmins);
+    const removeAdmins = strList(args.removeAdmins);
+    const ban = strList(args.ban);
+    const unban = strList(args.unban);
+    if (
+      name === undefined &&
+      description === undefined &&
+      addAdmins.length === 0 &&
+      removeAdmins.length === 0 &&
+      ban.length === 0 &&
+      unban.length === 0
+    ) {
+      return err('Provide at least one change (name, description, addAdmins, removeAdmins, ban, or unban).');
+    }
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+    if (!routing.platform_id.startsWith('group:')) {
+      return err(`"${routing.resolvedName}" is not a group — update_group only works on group destinations.`);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({
+        action: 'update_group',
+        platformId: routing.platform_id,
+        channelType: routing.channel_type,
+        name,
+        description,
+        addAdmins,
+        removeAdmins,
+        ban,
+        unban,
+      }),
+    });
+
+    log(`update_group: ${routing.resolvedName}`);
+    return ok(`Group update queued for ${routing.resolvedName} — you'll get a follow-up with the result.`);
+  },
+};
+
 registerTools([
   sendMessage,
   sendFile,
@@ -520,5 +590,6 @@ registerTools([
   setTyping,
   createGroup,
   updateGroupMembers,
+  updateGroup,
   sendVoice,
 ]);

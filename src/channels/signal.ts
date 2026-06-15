@@ -1247,40 +1247,33 @@ export function createSignalAdapter(config: {
 
     let content = text;
 
-    // Voice attachment — try transcription if WHISPER_BIN or OPENAI_API_KEY
-    // is configured; otherwise fall back to the original placeholder so
-    // operators who don't want transcription get the same UX as before.
-    if (hasVoice && audioAttachment?.id) {
-      const attachmentPath = join(config.signalDataDir, 'attachments', audioAttachment.id);
-      if (existsSync(attachmentPath)) {
-        log.info('Signal: voice attachment received', {
-          platformId,
-          attachmentId: audioAttachment.id,
-          path: attachmentPath,
-        });
-        const transcript = await transcribeAudioOptional(attachmentPath);
-        if (transcript) {
-          content = `[Voice: ${transcript}]`;
-          log.info('Signal: voice transcribed', { platformId, length: transcript.length });
-        } else {
-          content = '[Voice Message]';
-        }
+    // All inbound attachments are staged into the agent's mounted workspace via
+    // stageAttachmentForChat (docker-cp out of the daemon container — the
+    // signal-cli data dir is host-only / inside the daemon), then referenced by
+    // their in-container path and surfaced in the structured `attachments` array.
+    const attachmentRefs: Array<{ path: string; contentType: string }> = [];
+
+    // Voice notes / audio — same staging as everything else. (Previously this
+    // read config.signalDataDir directly, which never exists on a containerized
+    // daemon, so voice messages silently never reached the agent — exactly the
+    // gap the image path's docker-cp fix already closed.) Transcription (STT)
+    // is a separate, not-yet-wired concern; the agent gets the audio file.
+    if (audioAttachment?.id) {
+      const staged = stageAttachmentForChat(platformId, audioAttachment.id, audioAttachment.filename);
+      if (staged) {
+        const voiceLine = `[Voice: ${staged}]`;
+        content = content ? `${content}\n${voiceLine}` : voiceLine;
+        attachmentRefs.push({ path: staged, contentType: audioAttachment.contentType || 'audio/ogg' });
+        log.info('Signal: voice attachment staged', { platformId, attachmentId: audioAttachment.id, staged });
       } else {
-        log.warn('Signal: voice attachment file not found', {
-          id: audioAttachment.id,
-          path: attachmentPath,
-        });
-        content = '[Voice Message - file not found]';
+        const note = '[Voice message — file could not be retrieved]';
+        content = content ? `${content}\n${note}` : note;
+        log.info('Signal: voice attachment staging failed', { platformId, attachmentId: audioAttachment.id });
       }
     }
 
-    // Image attachments — emit `[Image: <path>]` lines so the agent's Read
-    // tool can pick them up, and surface the structured `attachments` array
-    // for consumers that prefer that shape. Without this, vision-capable
-    // models never see images sent over Signal.
-    // Attachments are staged into the agent's mounted workspace and referenced
-    // by their in-container path (the signal-cli data dir is host-only).
-    const attachmentRefs: Array<{ path: string; contentType: string }> = [];
+    // Image attachments — emit `[Image: <path>]` lines so vision-capable models
+    // (and the agent's Read tool) can pick them up.
     for (const img of imageAttachments) {
       const staged = stageAttachmentForChat(platformId, img.id!, img.filename);
       if (!staged) continue;
@@ -1555,23 +1548,58 @@ export function createSignalAdapter(config: {
    * confirmed (create_group works); `removeMembers` is the standard plural —
    * confirm on first kick (fails loudly otherwise).
    */
-  async function updateGroupMembers(platformId: string, ops: { add?: string[]; remove?: string[] }): Promise<boolean> {
+  /**
+   * General group mutation via signal-cli `updateGroup` — name, description,
+   * membership, admin roles, and bans. The single primitive all group-settings
+   * ops route through; `updateGroupMembers` delegates here. Consumer-agnostic
+   * (LLM path + any non-LLM consumer); exposed on the adapter.
+   *
+   * ⚠️ VERIFY ON SERV (field names not guessable): adds via `members`
+   * (confirmed working), removes via `removeMembers`, admins via `admins`,
+   * demote via `removeAdmins`, plus `name`, `description`, `ban`, `unban`.
+   * Fails loudly if any name is off.
+   */
+  async function updateGroupSettings(
+    platformId: string,
+    fields: {
+      name?: string;
+      description?: string;
+      addMembers?: string[];
+      removeMembers?: string[];
+      admins?: string[];
+      removeAdmins?: string[];
+      ban?: string[];
+      unban?: string[];
+    },
+  ): Promise<boolean> {
     if (!connected || !tcp || !platformId.startsWith('group:')) return false;
-    const add = (ops.add ?? []).filter((m) => typeof m === 'string' && m.length > 0);
-    const remove = (ops.remove ?? []).filter((m) => typeof m === 'string' && m.length > 0);
-    if (add.length === 0 && remove.length === 0) return false;
     const params: Record<string, unknown> = { groupId: platformId.slice('group:'.length) };
-    if (add.length > 0) params.members = add;
-    if (remove.length > 0) params.removeMembers = remove;
+    const list = (v?: string[]) => (v ?? []).filter((x) => typeof x === 'string' && x.length > 0);
+    if (typeof fields.name === 'string' && fields.name.length > 0) params.name = fields.name;
+    if (typeof fields.description === 'string') params.description = fields.description;
+    if (list(fields.addMembers).length) params.members = list(fields.addMembers);
+    if (list(fields.removeMembers).length) params.removeMembers = list(fields.removeMembers);
+    if (list(fields.admins).length) params.admins = list(fields.admins);
+    if (list(fields.removeAdmins).length) params.removeAdmins = list(fields.removeAdmins);
+    if (list(fields.ban).length) params.ban = list(fields.ban);
+    if (list(fields.unban).length) params.unban = list(fields.unban);
+    if (Object.keys(params).length <= 1) return false; // only groupId → nothing to change
     if (config.account) params.account = config.account;
     try {
       await tcp.rpc('updateGroup', params);
-      log.info('Signal group members updated', { platformId, add: add.length, remove: remove.length });
+      log.info('Signal group updated', {
+        platformId,
+        fields: Object.keys(params).filter((k) => k !== 'groupId' && k !== 'account'),
+      });
       return true;
     } catch (err) {
-      log.info('Signal: updateGroupMembers failed', { platformId, err: String(err) });
+      log.info('Signal: updateGroupSettings failed', { platformId, err: String(err) });
       return false;
     }
+  }
+
+  async function updateGroupMembers(platformId: string, ops: { add?: string[]; remove?: string[] }): Promise<boolean> {
+    return updateGroupSettings(platformId, { addMembers: ops.add, removeMembers: ops.remove });
   }
 
   /** Build + insert an inbound notification to the calling agent's session. */
@@ -1618,6 +1646,38 @@ export function createSignalAdapter(config: {
     if (add.length > 0) parts.push(`added ${add.length}`);
     if (remove.length > 0) parts.push(`removed ${remove.length}`);
     notifyAgent(inDb, `✅ Updated group ${platformId}: ${parts.join(', ')}.`);
+  };
+
+  const handleUpdateGroup: DeliveryActionHandler = async (content, _session, inDb) => {
+    const platformId = typeof content.platformId === 'string' ? content.platformId : '';
+    if (!platformId.startsWith('group:')) {
+      notifyAgent(inDb, '⚠️ update_group: the target must be a group destination.');
+      return;
+    }
+    const strList = (v: unknown): string[] | undefined =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length > 0) : undefined;
+    const fields = {
+      name: typeof content.name === 'string' ? content.name : undefined,
+      description: typeof content.description === 'string' ? content.description : undefined,
+      admins: strList(content.addAdmins),
+      removeAdmins: strList(content.removeAdmins),
+      ban: strList(content.ban),
+      unban: strList(content.unban),
+    };
+    const changed = Object.entries(fields)
+      .filter(([, v]) => (Array.isArray(v) ? v.length > 0 : v !== undefined))
+      .map(([k]) => k);
+    if (changed.length === 0) {
+      notifyAgent(inDb, '⚠️ update_group: nothing to change (provide name/description/admins/ban).');
+      return;
+    }
+    const ok = await updateGroupSettings(platformId, fields);
+    notifyAgent(
+      inDb,
+      ok
+        ? `✅ Updated group ${platformId}: ${changed.join(', ')}.`
+        : `⚠️ Could not update group ${platformId} (signal-cli rejected it).`,
+    );
   };
 
   /**
@@ -1981,6 +2041,7 @@ export function createSignalAdapter(config: {
     // via the channel registry, independent of the agent/LLM message loop.
     createGroup,
     updateGroupMembers,
+    updateGroupSettings,
 
     async setup(cfg: ChannelSetup): Promise<void> {
       setup = cfg;
@@ -2073,6 +2134,7 @@ export function createSignalAdapter(config: {
       if (!createGroupActionRegistered) {
         registerDeliveryAction('create_group', handleCreateGroup);
         registerDeliveryAction('update_group_members', handleUpdateGroupMembers);
+        registerDeliveryAction('update_group', handleUpdateGroup);
         createGroupActionRegistered = true;
       }
     },
