@@ -582,6 +582,52 @@ export const updateGroup: McpToolDefinition = {
   },
 };
 
+export const createPoll: McpToolDefinition = {
+  tool: {
+    name: 'create_poll',
+    description:
+      'Create a poll in the conversation (or a named destination) — members vote natively in the chat. ' +
+      'Provide a `question` and at least 2 `options`. By default voters can pick multiple options; pass ' +
+      '`multiple: false` for single-choice. (Note: reading the vote tallies back to you is not wired yet — ' +
+      'this creates the poll.) Group-capable channels only (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        question: { type: 'string', description: 'The poll question' },
+        options: { type: 'array', items: { type: 'string' }, description: 'Answer options (2+)' },
+        to: { type: 'string', description: 'Destination name. Optional if you have only one destination.' },
+        multiple: { type: 'boolean', description: 'Allow selecting multiple options (default true)' },
+      },
+      required: ['question', 'options'],
+    },
+  },
+  async handler(args) {
+    const question = (args.question as string)?.trim();
+    if (!question) return err('question is required');
+    const options = Array.isArray(args.options)
+      ? (args.options as unknown[]).filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+      : [];
+    if (options.length < 2) return err('provide at least 2 options');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    const id = generateId();
+    writeMessageOut({
+      id,
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ operation: 'poll', question, options, multiple: args.multiple !== false }),
+    });
+
+    log(`create_poll: "${question}" (${options.length} options) → ${routing.resolvedName}`);
+    return ok(`Poll sent to ${routing.resolvedName}.`);
+  },
+};
+
 registerTools([
   sendMessage,
   sendFile,
@@ -592,4 +638,5 @@ registerTools([
   updateGroupMembers,
   updateGroup,
   sendVoice,
+  createPoll,
 ]);

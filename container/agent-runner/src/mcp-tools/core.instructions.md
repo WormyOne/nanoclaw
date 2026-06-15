@@ -62,6 +62,10 @@ When someone edits a message you receive it again, marked `[The sender edited an
 - Respond **only if the edit materially changes things** (a different question, corrected facts, new constraints, a changed instruction). If it's cosmetic (a typo or rewording that doesn't change your answer), don't repeat yourself — a brief acknowledgement, a reaction, or silence is better.
 - If your earlier reply is now wrong or incomplete *because of* the edit, give the corrected delta and say briefly what changed — don't restate everything.
 
+### Polls (`create_poll`)
+
+To run a poll people can vote on natively in the chat: `mcp__nanoclaw__create_poll({ question, options, to?, multiple? })` — give a question and 2+ options. Voters can pick multiple by default; pass `multiple: false` for single-choice. Good for quick decisions (times, venues, preferences). Supported on group-capable channels (e.g. Signal). Reading the tallies back isn't wired yet — you create the poll; people vote in-app.
+
 ### Internal thoughts
 
 Wrap reasoning in `<internal>...</internal>` tags to mark it as scratchpad — logged but not sent.

@@ -1931,6 +1931,34 @@ export function createSignalAdapter(config: {
     }
   }
 
+  /**
+   * Create a Signal poll via signal-cli `sendPollCreate`. `multipleAnswers`
+   * controls single- vs multi-select. Returns the poll's timestamp (its id).
+   */
+  async function sendPoll(
+    platformId: string,
+    question: string,
+    options: string[],
+    multipleAnswers: boolean,
+  ): Promise<string | undefined> {
+    if (!connected || !tcp) return undefined;
+    const params: Record<string, unknown> = { question, options, multipleAnswers };
+    if (config.account) params.account = config.account;
+    if (platformId.startsWith('group:')) {
+      params.groupId = platformId.slice('group:'.length);
+    } else {
+      params.recipient = [platformId];
+    }
+    try {
+      const res = (await tcp.rpc('sendPollCreate', params)) as { timestamp?: number } | undefined;
+      log.info('Signal poll created', { platformId, options: options.length, multipleAnswers });
+      return res?.timestamp ? String(res.timestamp) : undefined;
+    } catch (err) {
+      log.error('Signal: sendPoll failed', { platformId, err: String(err) });
+      return undefined;
+    }
+  }
+
   async function sendText(
     platformId: string,
     text: string,
@@ -2245,6 +2273,22 @@ export function createSignalAdapter(config: {
       if (content && typeof content === 'object' && content.operation === 'edit') {
         await sendEdit(platformId, String(content.messageId ?? ''), String(content.text ?? ''));
         return undefined;
+      }
+
+      // Poll operation from the agent's create_poll tool. content:
+      //   { operation: 'poll', question, options: [...], multiple?: bool }
+      if (content && typeof content === 'object' && content.operation === 'poll') {
+        const c = content as Record<string, unknown>;
+        const question = String(c.question ?? '').trim();
+        const options = Array.isArray(c.options)
+          ? c.options.map((o) => String(o)).filter((o) => o.trim().length > 0)
+          : [];
+        const multiple = c.multiple !== false;
+        if (!question || options.length < 2) {
+          log.info('Signal: poll dropped — needs a question and >=2 options', { platformId });
+          return undefined;
+        }
+        return await sendPoll(platformId, question, options, multiple);
       }
 
       // Guard: any other explicit operation the adapter doesn't implement.
