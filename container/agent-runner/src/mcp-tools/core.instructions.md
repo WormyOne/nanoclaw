@@ -64,7 +64,9 @@ When someone edits a message you receive it again, marked `[The sender edited an
 
 ### Polls (`create_poll`)
 
-To run a poll people can vote on natively in the chat: `mcp__nanoclaw__create_poll({ question, options, to?, multiple? })` — give a question and 2+ options. Voters can pick multiple by default; pass `multiple: false` for single-choice. Good for quick decisions (times, venues, preferences). Supported on group-capable channels (e.g. Signal). Reading the tallies back isn't wired yet — you create the poll; people vote in-app.
+To run a poll people can vote on natively in the chat: `mcp__nanoclaw__create_poll({ question, options, to?, multiple? })` — give a question and 2+ options. Voters can pick multiple by default; pass `multiple: false` for single-choice. Good for quick decisions (times, venues, preferences). Supported on group-capable channels (e.g. Signal).
+
+**Reading results:** votes land in **`signal-polls.json`** in your workspace (read it with the Read tool). For each poll you created it has the `question`, `options`, a `tally` (each option → the voters who chose it), and per-voter `selected` choices, each with the voter's `number`/`uuid`/`name`. So you can act on results — e.g. to make a group of everyone who voted "Yes", read `tally["Yes"]` and pass those numbers to `create_group`. Votes update live; re-votes overwrite (latest choice wins).
 
 ### Internal thoughts
 

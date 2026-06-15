@@ -452,6 +452,16 @@ interface SignalDataMessage {
   remoteDelete?: { timestamp?: number };
   pinMessage?: { targetSentTimestamp?: number; targetAuthorUuid?: string; targetAuthorNumber?: string };
   unpinMessage?: { targetSentTimestamp?: number; targetAuthorUuid?: string; targetAuthorNumber?: string };
+  // Poll vote: targetSentTimestamp identifies the poll; optionIndexes are the
+  // voter's current selection; voteCount increments each re-vote (latest wins).
+  pollVote?: {
+    author?: string;
+    authorNumber?: string;
+    authorUuid?: string;
+    targetSentTimestamp?: number;
+    optionIndexes?: number[];
+    voteCount?: number;
+  };
 }
 
 interface SignalEnvelope {
@@ -855,6 +865,142 @@ export function createSignalAdapter(config: {
     }
   }
 
+  // ── Polls ──────────────────────────────────────────────────────────────────
+  // We track polls WE create (id → question/options/chat) and the votes that
+  // come back (per-voter latest selection), then write the tally + voter ids to
+  // signal-polls.json in each wired workspace so the agent can act on results
+  // (e.g. create a group of everyone who chose an option). Persisted so votes
+  // survive restarts; like reactions, votes cast while offline are unrecoverable.
+  interface PollDef {
+    platformId: string;
+    question: string;
+    options: string[];
+    createdAt: string;
+  }
+  interface PollVoteRec {
+    number?: string;
+    uuid?: string;
+    name?: string;
+    optionIndexes: number[];
+    voteCount: number;
+  }
+  const pollDefs = new Map<string, PollDef>();
+  const pollVotes = new Map<string, Map<string, PollVoteRec>>();
+
+  function pollStatePath(): string {
+    return join(DATA_DIR, 'signal-poll-state.json');
+  }
+
+  function savePollState(): void {
+    try {
+      const data = {
+        defs: [...pollDefs.entries()].map(([id, d]) => ({ id, ...d })),
+        votes: [...pollVotes.entries()].map(([id, m]) => ({ id, votes: [...m.values()] })),
+      };
+      writeFileSync(pollStatePath(), JSON.stringify(data, null, 2) + '\n');
+    } catch (err) {
+      log.info('Signal: poll state save failed', { err: String(err) });
+    }
+  }
+
+  function loadPollState(): void {
+    try {
+      if (!existsSync(pollStatePath())) return;
+      const data = JSON.parse(readFileSync(pollStatePath(), 'utf-8')) as {
+        defs?: Array<PollDef & { id: string }>;
+        votes?: Array<{ id: string; votes: PollVoteRec[] }>;
+      };
+      for (const d of data.defs ?? []) {
+        const { id, ...def } = d;
+        pollDefs.set(id, def);
+      }
+      for (const v of data.votes ?? []) {
+        const m = new Map<string, PollVoteRec>();
+        for (const rec of v.votes) m.set(rec.uuid ?? rec.number ?? '', rec);
+        pollVotes.set(v.id, m);
+      }
+      log.info('Signal poll state loaded', { polls: pollDefs.size });
+    } catch (err) {
+      log.info('Signal: poll state load failed', { err: String(err) });
+    }
+  }
+
+  /** Register a poll we just created so inbound votes can be tallied + named. */
+  function registerPoll(pollId: string, platformId: string, question: string, options: string[]): void {
+    pollDefs.set(pollId, { platformId, question, options, createdAt: new Date().toISOString() });
+    savePollState();
+    writePollsWorkspaceFile();
+  }
+
+  function writePollsWorkspaceFile(): void {
+    try {
+      const polls = [...pollDefs.entries()].map(([pollId, def]) => {
+        const votes = [...(pollVotes.get(pollId)?.values() ?? [])].map((v) => ({
+          number: v.number,
+          uuid: v.uuid,
+          name: v.name,
+          selected: v.optionIndexes.map((i) => def.options[i] ?? `#${i}`),
+        }));
+        // tally: option text → list of voters who currently have it selected.
+        const tally: Record<string, Array<{ number?: string; uuid?: string; name?: string }>> = {};
+        for (const opt of def.options) tally[opt] = [];
+        for (const v of votes) {
+          for (const opt of v.selected) {
+            (tally[opt] ??= []).push({ number: v.number, uuid: v.uuid, name: v.name });
+          }
+        }
+        return { pollId, chat: def.platformId, question: def.question, options: def.options, tally, voters: votes };
+      });
+      const chatsByFolderMap = chatsByFolder();
+      for (const folder of signalWiredFolders()) {
+        const dir = join(GROUPS_DIR, folder);
+        if (!existsSync(dir)) continue;
+        const chats = chatsByFolderMap.get(folder) ?? new Set<string>();
+        const scoped = polls.filter((p) => chats.has(p.chat));
+        const payload =
+          JSON.stringify(
+            {
+              note: 'Polls this agent created and their current votes (per-voter LATEST choice; re-votes overwrite). `tally` maps each option to the voters who chose it; use voter `number`/`uuid` to act, e.g. create a group of everyone who chose an option.',
+              polls: scoped,
+            },
+            null,
+            2,
+          ) + '\n';
+        writeFileSync(join(dir, 'signal-polls.json'), payload);
+      }
+    } catch (err) {
+      log.info('Signal: polls workspace write failed', { err: String(err) });
+    }
+  }
+
+  function recordPollVote(envelope: SignalEnvelope, pv: NonNullable<SignalDataMessage['pollVote']>): void {
+    const pollId = String(pv.targetSentTimestamp ?? '');
+    const number = envelope.sourceNumber ?? undefined;
+    const uuid = envelope.sourceUuid ?? envelope.source ?? undefined;
+    const voterKey = uuid ?? number ?? '';
+    if (!pollId || !voterKey) return;
+    let votes = pollVotes.get(pollId);
+    if (!votes) {
+      votes = new Map();
+      pollVotes.set(pollId, votes);
+    }
+    const existing = votes.get(voterKey);
+    const voteCount = pv.voteCount ?? 0;
+    // Latest vote wins (highest voteCount = most recent re-vote).
+    if (!existing || voteCount >= existing.voteCount) {
+      votes.set(voterKey, {
+        number,
+        uuid,
+        name: envelope.sourceName?.trim() || undefined,
+        optionIndexes: Array.isArray(pv.optionIndexes) ? pv.optionIndexes : [],
+        voteCount,
+      });
+    }
+    savePollState();
+    writePollsWorkspaceFile();
+    log.info('Signal poll vote', { pollId, voter: number ?? uuid, options: pv.optionIndexes ?? [] });
+  }
+
   function signalWiredFolders(): Set<string> {
     const folders = new Set<string>();
     for (const mg of getMessagingGroupsByChannel('signal')) {
@@ -1027,6 +1173,7 @@ export function createSignalAdapter(config: {
   }
 
   loadReactionTally();
+  loadPollState();
 
   function applyReactionToTally(
     target: string,
@@ -1170,6 +1317,14 @@ export function createSignalAdapter(config: {
         await emitSystem(`[${sysName} updated the group${change ? `: ${change}` : ''}]`);
         return;
       }
+    }
+
+    // Poll votes arrive as dataMessage.pollVote with no message text. Record the
+    // tally + voter id into signal-polls.json (the agent reads it on demand) and
+    // do NOT wake the agent — per-vote wakes would be spam.
+    if (dataMessage.pollVote) {
+      recordPollVote(envelope, dataMessage.pollVote);
+      return;
     }
 
     // Reactions arrive as dataMessage.reaction with no message text — handle
@@ -1952,7 +2107,13 @@ export function createSignalAdapter(config: {
     try {
       const res = (await tcp.rpc('sendPollCreate', params)) as { timestamp?: number } | undefined;
       log.info('Signal poll created', { platformId, options: options.length, multipleAnswers });
-      return res?.timestamp ? String(res.timestamp) : undefined;
+      if (res?.timestamp) {
+        // Register so inbound votes (which carry only option indices) can be
+        // mapped to option text + tallied in signal-polls.json.
+        registerPoll(String(res.timestamp), platformId, question, options);
+        return String(res.timestamp);
+      }
+      return undefined;
     } catch (err) {
       log.error('Signal: sendPoll failed', { platformId, err: String(err) });
       return undefined;
