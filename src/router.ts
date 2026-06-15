@@ -20,6 +20,7 @@
 import { getChannelAdapter } from './channels/channel-registry.js';
 import { gateCommand } from './command-gate.js';
 import { getAgentGroup } from './db/agent-groups.js';
+import { getChannelMode, isAgentMuted } from './modules/channel-modes.js';
 import { recordDroppedMessage } from './db/dropped-messages.js';
 import {
   createMessagingGroup,
@@ -159,6 +160,19 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
   // Pre-route interceptor — lets modules consume messages before any routing
   // (e.g. free-text replies during multi-step approval flows).
   if (messageInterceptor && (await messageInterceptor(event))) return;
+
+  // 0a. Channel mode (shared with the signal-gateway IRC bot). In `irc`/`zero`
+  //     the AI agent is muted and must not act; `zero` means never read, so we
+  //     drop here BEFORE any content is parsed or logged (only metadata —
+  //     channel id + mode — is touched). See src/modules/channel-modes.ts.
+  if (isAgentMuted(event.channelType, event.platformId)) {
+    log.debug('Message dropped — channel muted for AI agent', {
+      channelType: event.channelType,
+      platformId: event.platformId,
+      mode: getChannelMode(event.channelType, event.platformId),
+    });
+    return;
+  }
 
   // 0. Apply the adapter's thread policy. Non-threaded adapters (Telegram,
   //    WhatsApp, iMessage, email) collapse threads to the channel.

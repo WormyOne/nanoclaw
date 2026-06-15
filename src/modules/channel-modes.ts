@@ -1,0 +1,67 @@
+/**
+ * Channel modes — shared with the signal-gateway IRC bot.
+ *
+ * A Signal group can be in one of three modes, set by the non-AI bot and read
+ * here so NanoClaw honours them:
+ *   - `ai`   — the AI agent (this) responds. (default)
+ *   - `irc`  — the IRC bot owns the channel; the AI agent is MUTED.
+ *   - `zero` — nobody reads it; the AI agent drops every message unread.
+ *
+ * Backed by a JSON file the bot writes atomically (`SIGNAL_CHANNEL_MODES_FILE`,
+ * default `~/.local/share/signal-gateway/channel-modes.json`). Key = the bare
+ * Signal group id (NanoClaw's platform_id is `group:<id>`, so we strip the
+ * prefix). Absent / unreadable / non-signal → `ai` (safe default: never mute by
+ * accident). Cached by mtime so the hot path is a cheap stat.
+ */
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+export type ChannelMode = 'ai' | 'irc' | 'zero';
+
+function modeFilePath(): string {
+  return (
+    process.env.SIGNAL_CHANNEL_MODES_FILE ||
+    path.join(os.homedir(), '.local', 'share', 'signal-gateway', 'channel-modes.json')
+  );
+}
+
+let cache: Record<string, string> = {};
+let cacheMtimeMs = -1;
+let cachePath = '';
+
+function loadModes(): Record<string, string> {
+  const p = modeFilePath();
+  try {
+    const stat = fs.statSync(p);
+    // Reload when the file changes OR the configured path changes (also keeps
+    // tests honest when they point the env var at a fresh file).
+    if (p !== cachePath || stat.mtimeMs !== cacheMtimeMs) {
+      cache = JSON.parse(fs.readFileSync(p, 'utf-8')) as Record<string, string>;
+      cacheMtimeMs = stat.mtimeMs;
+      cachePath = p;
+    }
+  } catch {
+    // Missing file (bot not installed) or parse error → no modes set.
+    cache = {};
+    cacheMtimeMs = -1;
+    cachePath = p;
+  }
+  return cache;
+}
+
+export function getChannelMode(channelType: string, platformId: string): ChannelMode {
+  if (channelType !== 'signal') return 'ai';
+  const key = platformId.startsWith('group:') ? platformId.slice('group:'.length) : platformId;
+  const mode = loadModes()[key];
+  return mode === 'irc' || mode === 'zero' ? mode : 'ai';
+}
+
+/**
+ * In `irc`/`zero` the AI agent must not act — the IRC bot (or no one) owns the
+ * channel. `zero` additionally means the message must not be read at all, so
+ * callers should drop BEFORE parsing content.
+ */
+export function isAgentMuted(channelType: string, platformId: string): boolean {
+  return getChannelMode(channelType, platformId) !== 'ai';
+}
