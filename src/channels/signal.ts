@@ -2087,6 +2087,33 @@ export function createSignalAdapter(config: {
   }
 
   /**
+   * Delete a previously-sent message for everyone (signal-cli `remoteDelete`,
+   * targeting the original message's timestamp). Only our own messages have a
+   * stored send-id; ids arrive host-namespaced "<ts>:<agent-group-id>".
+   */
+  async function sendRemoteDelete(platformId: string, targetMsgId: string): Promise<void> {
+    if (!connected || !tcp) return;
+    const targetTimestamp = Number(targetMsgId.split(':')[0]);
+    if (!Number.isFinite(targetTimestamp) || targetTimestamp <= 0) {
+      log.info('Signal: dropping malformed delete', { platformId, targetMsgId });
+      return;
+    }
+    const params: Record<string, unknown> = { targetTimestamp };
+    if (config.account) params.account = config.account;
+    if (platformId.startsWith('group:')) {
+      params.groupId = platformId.slice('group:'.length);
+    } else {
+      params.recipient = [platformId];
+    }
+    try {
+      await tcp.rpc('remoteDelete', params);
+      log.info('Signal message deleted', { platformId, targetTimestamp });
+    } catch (err) {
+      log.info('Signal: remoteDelete failed', { platformId, targetTimestamp, err: String(err) });
+    }
+  }
+
+  /**
    * Create a Signal poll via signal-cli `sendPollCreate`. `multipleAnswers`
    * controls single- vs multi-select. Returns the poll's timestamp (its id).
    */
@@ -2433,6 +2460,13 @@ export function createSignalAdapter(config: {
       // signal-cli has no separate edit RPC: it's `send` with an editTimestamp.
       if (content && typeof content === 'object' && content.operation === 'edit') {
         await sendEdit(platformId, String(content.messageId ?? ''), String(content.text ?? ''));
+        return undefined;
+      }
+
+      // Delete operation from the agent's delete_message tool — remote-delete a
+      // previously-sent message. content: { operation: 'delete', messageId }.
+      if (content && typeof content === 'object' && content.operation === 'delete') {
+        await sendRemoteDelete(platformId, String(content.messageId ?? ''));
         return undefined;
       }
 

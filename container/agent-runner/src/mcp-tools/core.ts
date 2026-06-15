@@ -244,6 +244,46 @@ export const editMessage: McpToolDefinition = {
   },
 };
 
+export const deleteMessage: McpToolDefinition = {
+  tool: {
+    name: 'delete_message',
+    description:
+      'Delete a message you previously sent — a remote delete that removes it for everyone in the chat. ' +
+      'Pass `messageId` as the integer id shown for your message. Only your own messages can be deleted.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        messageId: { type: 'integer', description: 'Message ID (the numeric id shown in messages) of YOUR message' },
+      },
+      required: ['messageId'],
+    },
+  },
+  async handler(args) {
+    const seq = Number(args.messageId);
+    if (!seq) return err('messageId is required');
+
+    const platformId = getMessageIdBySeq(seq);
+    if (!platformId) return err(`Message #${seq} not found`);
+
+    const routing = getRoutingBySeq(seq);
+    if (!routing || !routing.channel_type || !routing.platform_id) {
+      return err(`Cannot determine destination for message #${seq}`);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ operation: 'delete', messageId: platformId }),
+    });
+
+    log(`delete_message: #${seq} → ${platformId}`);
+    return ok(`Delete queued for #${seq}`);
+  },
+};
+
 export const addReaction: McpToolDefinition = {
   tool: {
     name: 'add_reaction',
@@ -632,6 +672,7 @@ registerTools([
   sendMessage,
   sendFile,
   editMessage,
+  deleteMessage,
   addReaction,
   setTyping,
   createGroup,

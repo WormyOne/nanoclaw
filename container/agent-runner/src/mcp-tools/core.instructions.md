@@ -68,6 +68,10 @@ To run a poll people can vote on natively in the chat: `mcp__nanoclaw__create_po
 
 **Reading results:** votes land in **`signal-polls.json`** in your workspace (read it with the Read tool). For each poll you created it has the `question`, `options`, a `tally` (each option → the voters who chose it), and per-voter `selected` choices, each with the voter's `number`/`uuid`/`name`. So you can act on results — e.g. to make a group of everyone who voted "Yes", read `tally["Yes"]` and pass those numbers to `create_group`. Votes update live; re-votes overwrite (latest choice wins).
 
+### Deleting your own messages (`delete_message`)
+
+Use `mcp__nanoclaw__delete_message({ messageId })` to remove a message you sent — a remote delete for everyone in the chat. Pass the numeric id of your message. Use it to retract a mistake or clean up; you can only delete your own messages.
+
 ### Internal thoughts
 
 Wrap reasoning in `<internal>...</internal>` tags to mark it as scratchpad — logged but not sent.
