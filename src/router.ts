@@ -174,6 +174,22 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
     return;
   }
 
+  // 0b. Slash-commands in a Signal group are the IRC bot's namespace, not the
+  //     AI agent's. Skip them so the agent never wakes on /irc, /help, /kick,
+  //     etc. — including the very `/irc` that flips this channel (which arrives
+  //     while the channel is still `ai`, before the mute applies). Without this
+  //     the agent "thinks" on a command it has nothing to say to, then stays
+  //     silent. Cheap leading-char check; DMs are unaffected (IRC bot's DM is off).
+  if (event.channelType === 'signal' && event.platformId.startsWith('group:')) {
+    const text = (safeParseContent(event.message.content).text ?? '').trimStart();
+    if (text.startsWith('/')) {
+      log.debug('Message skipped — Signal /command (IRC bot territory)', {
+        platformId: event.platformId,
+      });
+      return;
+    }
+  }
+
   // 0. Apply the adapter's thread policy. Non-threaded adapters (Telegram,
   //    WhatsApp, iMessage, email) collapse threads to the channel.
   const adapter = getChannelAdapter(event.channelType);
