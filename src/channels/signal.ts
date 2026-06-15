@@ -1880,7 +1880,11 @@ export function createSignalAdapter(config: {
    * + textStyles) — keeps this function single-purpose and avoids a long
    * caption colliding with signal-cli's per-message size limits.
    */
-  async function sendAttachments(platformId: string, files: { filename: string; data: Buffer }[]): Promise<void> {
+  async function sendAttachments(
+    platformId: string,
+    files: { filename: string; data: Buffer }[],
+    voiceNote = false,
+  ): Promise<void> {
     if (!connected || !tcp) return;
     if (files.length === 0) return;
 
@@ -1917,6 +1921,10 @@ export function createSignalAdapter(config: {
 
     try {
       const params: Record<string, unknown> = { attachments: rpcPaths };
+      // signal-cli's `--voice-note` flag → JSON-RPC `voiceNote: true`, which
+      // makes Signal render the (single) audio attachment as a playable voice
+      // message instead of a file card.
+      if (voiceNote) params.voiceNote = true;
       if (config.account) params.account = config.account;
       if (platformId.startsWith('group:')) {
         params.groupId = platformId.slice('group:'.length);
@@ -2210,12 +2218,18 @@ export function createSignalAdapter(config: {
         }
       }
 
+      // Voice notes: content.voiceNote marks the (single) audio attachment as a
+      // Signal voice message rather than a generic file. Set by the send_voice
+      // tool (TTS output).
+      const voiceNote =
+        typeof content === 'object' && content !== null && (content as Record<string, unknown>).voiceNote === true;
+
       // Send accompanying text first so it lands above the attachment(s) in
       // the recipient's chat. Both branches no-op cleanly if their input is
       // empty, so any combination of (text, files) works.
       let sentId: string | undefined;
       if (text) sentId = await sendText(platformId, text, quote);
-      if (files.length > 0) await sendAttachments(platformId, files);
+      if (files.length > 0) await sendAttachments(platformId, files, voiceNote);
       return sentId;
     },
 

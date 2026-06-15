@@ -46,6 +46,10 @@ On group-capable channels (e.g. Signal) you can create a new group with yourself
 
 To add or remove (kick) people from a group you can message: `mcp__nanoclaw__update_group_members({ to, add?, remove? })`. `to` is the group's destination name (omit it if the current conversation *is* the group); `add`/`remove` are lists of platform identifiers (e.g. phone numbers for Signal). Removing kicks them out. You'll get a follow-up message with the outcome.
 
+### Speaking (`send_voice`)
+
+To reply with **spoken audio** instead of (or as well as) text, use `mcp__nanoclaw__send_voice({ text, to? })`. It synthesizes the text locally (Piper TTS) and delivers it as a voice note. Keep it concise — it's read aloud. Use it when the user asks you to "say"/"speak"/"voice" something, or when a short spoken reply is clearly nicer than text.
+
 ### Internal thoughts
 
 Wrap reasoning in `<internal>...</internal>` tags to mark it as scratchpad — logged but not sent.

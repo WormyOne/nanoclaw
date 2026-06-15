@@ -48,6 +48,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libxshmfence1 \
         ca-certificates \
         curl \
+        ffmpeg \
         git \
         tini \
         unzip \
@@ -69,6 +70,32 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" && \
     install -m 0755 /root/.bun/bin/bun /usr/local/bin/bun && \
     rm -rf /root/.bun
+
+# ---- Piper TTS (local, offline) ----------------------------------------------
+# Binary + an en_GB voice model, baked in so the agent can synthesize Signal
+# voice notes with no network / hosted API (ffmpeg, installed above, converts
+# Piper's WAV → ogg/opus). Pinned; bump deliberately.
+ARG PIPER_VERSION=2023.11.14-2
+ARG PIPER_VOICE=en_GB-alba-medium
+ENV PIPER_BIN=/opt/piper/piper
+ENV PIPER_MODEL=/opt/piper/voices/en_GB-alba-medium.onnx
+ENV PIPER_ESPEAK_DATA=/opt/piper/espeak-ng-data
+RUN set -eux; \
+    case "$(uname -m)" in \
+      x86_64) PARCH=x86_64 ;; \
+      aarch64|arm64) PARCH=aarch64 ;; \
+      *) echo "unsupported arch for piper: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/rhasspy/piper/releases/download/${PIPER_VERSION}/piper_linux_${PARCH}.tar.gz" -o /tmp/piper.tar.gz; \
+    tar -xzf /tmp/piper.tar.gz -C /opt; \
+    rm /tmp/piper.tar.gz; \
+    ln -sf /opt/piper/piper /usr/local/bin/piper; \
+    mkdir -p /opt/piper/voices; \
+    base="https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/alba/medium/${PIPER_VOICE}"; \
+    curl -fsSL "${base}.onnx" -o "/opt/piper/voices/${PIPER_VOICE}.onnx"; \
+    curl -fsSL "${base}.onnx.json" -o "/opt/piper/voices/${PIPER_VOICE}.onnx.json"; \
+    echo "piper TTS check:"; echo "hello from piper" | /opt/piper/piper --model "/opt/piper/voices/${PIPER_VOICE}.onnx" --espeak_data /opt/piper/espeak-ng-data --output_file /tmp/piper-check.wav; \
+    ls -l /tmp/piper-check.wav && rm -f /tmp/piper-check.wav
 
 # ---- agent-runner deps -------------------------------------------------------
 # Deps are cached independently of CLI versions. Source is NOT baked in —

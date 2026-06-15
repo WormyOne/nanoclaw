@@ -6,6 +6,9 @@
  * translates name → routing tuple. Permission enforcement happens on
  * the host side in delivery.ts via the agent_destinations table.
  */
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+
 import fs from 'fs';
 import path from 'path';
 
@@ -442,4 +445,80 @@ export const updateGroupMembers: McpToolDefinition = {
   },
 };
 
-registerTools([sendMessage, sendFile, editMessage, addReaction, setTyping, createGroup, updateGroupMembers]);
+export const sendVoice: McpToolDefinition = {
+  tool: {
+    name: 'send_voice',
+    description:
+      'Speak: synthesize `text` to audio with local TTS (Piper) and deliver it as a voice note. Use when a ' +
+      'spoken reply is wanted instead of (or alongside) text. `to` is optional if you have one destination. ' +
+      'Keep it reasonably short — it is read aloud. Offline/local; on channels without voice-note support the ' +
+      'audio is delivered as a normal audio file.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        text: { type: 'string', description: 'The text to speak' },
+        to: { type: 'string', description: 'Destination name. Optional if you have only one destination.' },
+      },
+      required: ['text'],
+    },
+  },
+  async handler(args) {
+    const text = (args.text as string)?.trim();
+    if (!text) return err('text is required');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    const piperBin = process.env.PIPER_BIN || 'piper';
+    const piperModel = process.env.PIPER_MODEL || '/opt/piper/voices/en_GB-alba-medium.onnx';
+    const espeakData = process.env.PIPER_ESPEAK_DATA;
+
+    const id = generateId();
+    const outboxDir = path.join('/workspace/outbox', id);
+    const oggName = 'voice.ogg';
+    const wavPath = path.join(os.tmpdir(), `tts-${id}.wav`);
+    const oggPath = path.join(outboxDir, oggName);
+
+    try {
+      fs.mkdirSync(outboxDir, { recursive: true });
+      // Piper reads text from stdin, writes a WAV.
+      const piperArgs = ['--model', piperModel, '--output_file', wavPath];
+      if (espeakData) piperArgs.push('--espeak_data', espeakData);
+      execFileSync(piperBin, piperArgs, { input: text, stdio: ['pipe', 'ignore', 'pipe'] });
+      // Convert to ogg/opus for a Signal voice note.
+      execFileSync('ffmpeg', ['-y', '-i', wavPath, '-c:a', 'libopus', '-b:a', '32k', oggPath], { stdio: 'ignore' });
+    } catch (e) {
+      return err(`TTS synthesis failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      try {
+        fs.unlinkSync(wavPath);
+      } catch {
+        /* best-effort */
+      }
+    }
+
+    writeMessageOut({
+      id,
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ files: [oggName], voiceNote: true }),
+    });
+
+    log(`send_voice: ${id} → ${routing.resolvedName} (${text.length} chars)`);
+    return ok(`Voice note sent to ${routing.resolvedName}.`);
+  },
+};
+
+registerTools([
+  sendMessage,
+  sendFile,
+  editMessage,
+  addReaction,
+  setTyping,
+  createGroup,
+  updateGroupMembers,
+  sendVoice,
+]);
