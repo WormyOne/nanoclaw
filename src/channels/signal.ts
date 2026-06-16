@@ -30,6 +30,7 @@ import {
 } from '../db/messaging-groups.js';
 import { deleteDestination, getDestinationByTarget } from '../modules/agent-to-agent/db/agent-destinations.js';
 import { registerApprovalHandler, requestApproval } from '../modules/approvals/primitive.js';
+import { setChannelMode } from '../modules/channel-modes.js';
 import { insertMessage } from '../db/session-db.js';
 import { registerDeliveryAction, type DeliveryActionHandler } from '../delivery.js';
 import { readEnvFile } from '../env.js';
@@ -2316,6 +2317,11 @@ export function createSignalAdapter(config: {
     const members = (Array.isArray(content.members) ? content.members : []).filter(
       (m): m is string => typeof m === 'string' && m.length > 0,
     );
+    // `mode` controls whether the new group is wired to the AI at all. ai
+    // (default) → wire. irc/zero → bot-only: set the channel mode and DO NOT
+    // wire, so NanoClaw never sees a message from it (no agent, no directory
+    // entry, and the mode would mute it even if something tried).
+    const mode = content.mode === 'irc' || content.mode === 'zero' ? content.mode : 'ai';
     if (!name) {
       notify('⚠️ create_group failed: a group name is required.');
       return;
@@ -2347,7 +2353,19 @@ export function createSignalAdapter(config: {
       return;
     }
 
-    // Wire to the calling agent group (idempotent). createMessagingGroupAgent
+    // Bot-only group: record the mode and leave it UNWIRED — no AI agent ever.
+    if (mode !== 'ai') {
+      const set = setChannelMode('signal', platformId, mode);
+      log.info('Signal bot-only group created', { name, platformId, mode, modeSet: set });
+      notify(
+        `✅ Created bot-only Signal group "${name}" (${platformId}) in ${mode.toUpperCase()} mode with you as admin. ` +
+          `It is NOT wired to NanoClaw — no AI agent will ever read it; the gateway host bot runs it. ` +
+          (set ? '' : '⚠️ (mode flag could not be written — set it from the gateway to be safe.) '),
+      );
+      return;
+    }
+
+    // AI mode: wire to the calling agent group (idempotent). createMessagingGroupAgent
     // also creates the agent_destinations row used to address the group.
     const alreadyWired = getMessagingGroupAgents(mg.id).some((w) => w.agent_group_id === session.agent_group_id);
     if (!alreadyWired) {

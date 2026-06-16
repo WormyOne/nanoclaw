@@ -65,3 +65,36 @@ export function getChannelMode(channelType: string, platformId: string): Channel
 export function isAgentMuted(channelType: string, platformId: string): boolean {
   return getChannelMode(channelType, platformId) !== 'ai';
 }
+
+/**
+ * Set a channel's mode in the shared store. Read-merge-write (so we never
+ * clobber entries the gateway owns) + atomic rename (so a concurrent reader
+ * never sees a half-written file). The gateway's periodic label sync picks the
+ * change up and relabels the member accordingly — this is the ONLY way the AI
+ * side influences the label, and it stays honest because the mode it writes is
+ * self-enforcing (irc/zero actually mute the agent). Returns false on non-signal
+ * or any IO failure. NOTE: a rare write-write race with the gateway can drop one
+ * update; re-issue if a mode set doesn't stick.
+ */
+export function setChannelMode(channelType: string, platformId: string, mode: ChannelMode): boolean {
+  if (channelType !== 'signal') return false;
+  const key = platformId.startsWith('group:') ? platformId.slice('group:'.length) : platformId;
+  const p = modeFilePath();
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    let current: Record<string, string> = {};
+    try {
+      current = JSON.parse(fs.readFileSync(p, 'utf-8')) as Record<string, string>;
+    } catch {
+      // fresh / unreadable → start empty
+    }
+    current[key] = mode;
+    const tmp = `${p}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + '\n');
+    fs.renameSync(tmp, p);
+    cacheMtimeMs = -1; // invalidate our own cache so a subsequent read reflects this
+    return true;
+  } catch {
+    return false;
+  }
+}

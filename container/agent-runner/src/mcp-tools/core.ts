@@ -403,12 +403,14 @@ export const createGroup: McpToolDefinition = {
   tool: {
     name: 'create_group',
     description:
-      'Create a new group chat on the current platform with you (the bot) as admin, and wire it to you so ' +
-      'you can message it. Provide a `name` and optionally a list of `members` (platform identifiers, e.g. ' +
-      'phone numbers like "+15551234567" for Signal). You will receive a follow-up message reporting the ' +
-      'outcome and the new group id. The group becomes addressable as a destination when your session next ' +
-      'spawns. Only supported on group-capable channels (e.g. Signal); a no-op response means the platform ' +
-      'does not support it.',
+      'Create a new group chat on the current platform with you (the bot) as admin. Provide a `name` and ' +
+      'optionally a list of `members` (platform identifiers, e.g. phone numbers like "+15551234567" for Signal). ' +
+      "Optional `mode` sets how the new group is run: `ai` (default) wires it to you — you read and respond, and " +
+      'it becomes addressable as a destination on your next session spawn. `irc` or `zero` create a **bot-only** ' +
+      'group with **no AI ever**: NanoClaw is not wired and never sees its messages — the gateway host bot runs it ' +
+      '(`irc` = responds to admin slash-commands; `zero` = announce-only / ignores all input). Use irc/zero to spin ' +
+      'up a channel the AI should never read. You get a follow-up message with the outcome and new group id. ' +
+      'Group-capable channels only (e.g. Signal).',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -418,6 +420,11 @@ export const createGroup: McpToolDefinition = {
           items: { type: 'string' },
           description: 'Optional platform identifiers to add (e.g. "+15551234567" for Signal)',
         },
+        mode: {
+          type: 'string',
+          enum: ['ai', 'irc', 'zero'],
+          description: 'ai (default): wired to you. irc/zero: bot-only group, NanoClaw never wired or reads it.',
+        },
       },
       required: ['name'],
     },
@@ -426,15 +433,20 @@ export const createGroup: McpToolDefinition = {
     const name = (args.name as string)?.trim();
     if (!name) return err('name is required');
     const members = Array.isArray(args.members) ? (args.members as unknown[]).filter((m) => typeof m === 'string') : [];
+    const mode = args.mode === 'irc' || args.mode === 'zero' ? args.mode : 'ai';
 
     writeMessageOut({
       id: generateId(),
       kind: 'system',
-      content: JSON.stringify({ action: 'create_group', name, members }),
+      content: JSON.stringify({ action: 'create_group', name, members, mode }),
     });
 
-    log(`create_group: "${name}" (${members.length} members)`);
-    return ok(`Group "${name}" creation queued — you'll get a follow-up message with the result.`);
+    log(`create_group: "${name}" (${members.length} members, mode=${mode})`);
+    return ok(
+      mode === 'ai'
+        ? `Group "${name}" creation queued — you'll get a follow-up message with the result.`
+        : `Bot-only ("${mode}") group "${name}" creation queued — it will NOT be wired to you. Follow-up to come.`,
+    );
   },
 };
 

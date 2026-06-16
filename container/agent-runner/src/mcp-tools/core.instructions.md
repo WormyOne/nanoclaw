@@ -40,7 +40,11 @@ This is platform-agnostic; on channels without a typing indicator it's a harmles
 
 ### Creating a group (`create_group`)
 
-On group-capable channels (e.g. Signal) you can create a new group with yourself as admin: `mcp__nanoclaw__create_group({ name, members? })`, where `members` is an optional list of platform identifiers (e.g. phone numbers like `"+15551234567"` on Signal). The call returns immediately; you'll get a **follow-up message** reporting success (with the new group id) or failure — wait for it rather than assuming it worked. The new group is wired to you automatically and becomes addressable as a destination when your session next spawns.
+On group-capable channels (e.g. Signal) you can create a new group with yourself as admin: `mcp__nanoclaw__create_group({ name, members?, mode? })`, where `members` is an optional list of platform identifiers (e.g. phone numbers like `"+15551234567"` on Signal). The call returns immediately; you'll get a **follow-up message** reporting success (with the new group id) or failure — wait for it rather than assuming it worked.
+
+`mode` controls how the new group is run:
+- **`ai`** (default) — wired to you: you read and respond, and it becomes addressable as a destination when your session next spawns.
+- **`irc`** / **`zero`** — a **bot-only** group with **no AI ever**: it is *not* wired to you and you will never see its messages. The gateway host bot runs it (`irc` = responds to admin slash-commands; `zero` = announce-only / ignores all input). Use this to spin up a channel the AI should never read. Because it's unwired, you can't message or manage it afterward from here — that's intentional.
 
 ### Managing group members (`update_group_members`)
 
