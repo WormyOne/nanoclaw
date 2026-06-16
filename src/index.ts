@@ -16,6 +16,7 @@ import { ensureContainerRuntimeRunning, cleanupOrphans } from './container-runti
 import { startActiveDeliveryPoll, startSweepDeliveryPoll, setDeliveryAdapter, stopDeliveryPolls } from './delivery.js';
 import { startHostSweep, stopHostSweep } from './host-sweep.js';
 import { routeInbound } from './router.js';
+import { getMessagingGroupByPlatform, updateMessagingGroup } from './db/messaging-groups.js';
 import { log } from './log.js';
 import { enforceUpgradeTripwire } from './upgrade-state.js';
 
@@ -127,6 +128,26 @@ async function main(): Promise<void> {
           name,
           isGroup,
         });
+        // Persist the discovered chat/group name onto the messaging group so
+        // everything downstream that names the channel — approval cards,
+        // destinations, admin listings — has a human-readable label instead of
+        // falling back to "a <channel> channel". Only write on a real change
+        // (skip empties) so this is a no-op on the steady-state hot path.
+        const trimmed = name?.trim();
+        if (!trimmed) return;
+        try {
+          const mg = getMessagingGroupByPlatform(adapter.channelType, platformId);
+          if (mg && mg.name !== trimmed) {
+            updateMessagingGroup(mg.id, { name: trimmed });
+            log.info('Messaging group name updated from channel metadata', {
+              id: mg.id,
+              channelType: adapter.channelType,
+              name: trimmed,
+            });
+          }
+        } catch (err) {
+          log.warn('Failed to persist channel metadata name', { platformId, err: String(err) });
+        }
       },
       onAction(questionId, selectedOption, userId) {
         dispatchResponse({

@@ -50,6 +50,28 @@ To add or remove (kick) people from a group you can message: `mcp__nanoclaw__upd
 
 To change a group's properties: `mcp__nanoclaw__update_group({ to, name?, description?, addAdmins?, removeAdmins?, ban?, unban? })` — rename, set description, grant/revoke admin, or ban/unban people (list fields take platform ids like phone numbers). `to` is the group destination (omit if the current chat is the group). For adding/removing ordinary members, use `update_group_members` instead.
 
+**You cannot set your own member label** (the small tag next to your name in the member list, e.g. "AI Agent: …"). That label is set by an external authority to tell people, honestly, whether an AI is connected to the channel — it is intentionally outside your control, and there is no tool for it. Don't try to change it via `update_group` or any other means; the host will refuse.
+
+### Leaving / deleting a group (`leave_group` / `delete_group`)
+
+`mcp__nanoclaw__leave_group({ to? })` — you quit the group and it's unwired from you, but the other members keep it. This is the gentle option: use it when you just want out. If you're the only admin, admin is handed to another member so the exit isn't blocked. You get a follow-up with the result.
+
+`mcp__nanoclaw__delete_group({ to?, confirm: true })` — the heavy option: removes **all** other members, then you leave and forget it. ⚠️ **Destructive and irreversible** (Signal has no true "delete"; this empties the group). It needs **both** `confirm: true` from you **and** a human owner/admin to approve the card it raises — it will not happen on your say-so alone. Double-check the group; there's no undo. If you only want out, prefer `leave_group`.
+
+### Group invite link (`get_group_link` + `update_group`)
+
+To **read** a group's invite link: `mcp__nanoclaw__get_group_link({ to? })` — `to` is the group destination (omit if the current chat is the group). You get a **follow-up message** with the `https://signal.group/...` URL, or a note that the link is off. To **control** the link, use `update_group({ link, resetLink })`: `link` is `"enabled"`, `"enabled-with-approval"` (admins approve joiners), or `"disabled"`; `resetLink: true` regenerates the URL (old link stops working). Group-capable channels only (e.g. Signal).
+
+### Pinning messages (`pin_message` / `unpin_message`)
+
+`mcp__nanoclaw__pin_message({ messageId, durationSeconds? })` pins a message to the top of the chat for everyone; you can pin anyone's message, not just your own. Pass the numeric `messageId` shown for the message. `durationSeconds` is optional — omit (or `-1`) to pin indefinitely. `mcp__nanoclaw__unpin_message({ messageId })` removes a pin. Good for surfacing an important announcement, the group rules, or a current task. Group-capable channels (e.g. Signal).
+
+### Group avatar (`get_group_avatar` / `set_group_avatar`)
+
+To **read** a group's photo: `mcp__nanoclaw__get_group_avatar({ to? })` — `to` is the group destination (omit if the current chat is the group). The call returns immediately and you get a **follow-up message** with the path where the image was saved in your workspace (under `incoming/`), or a note that no avatar is set — wait for it, then Read the file if you need to inspect it.
+
+To **set** a group's photo: `mcp__nanoclaw__set_group_avatar({ path, to? })` — `path` is an image file (relative to `/workspace/agent/` or absolute); any image you have works (fetched, generated, or received). `to` is the group destination (omit if the current chat is the group). Group-capable channels only (e.g. Signal).
+
 ### Speaking (`send_voice`)
 
 To reply with **spoken audio** instead of (or as well as) text, use `mcp__nanoclaw__send_voice({ text, to? })`. It synthesizes the text locally (Piper TTS) and delivers it as a voice note. Keep it concise — it's read aloud. Use it when the user asks you to "say"/"speak"/"voice" something, or when a short spoken reply is clearly nicer than text.

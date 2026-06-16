@@ -22,10 +22,14 @@ import { getAgentGroup } from '../db/agent-groups.js';
 import {
   createMessagingGroup,
   createMessagingGroupAgent,
+  deleteMessagingGroup,
+  deleteMessagingGroupAgent,
   getMessagingGroupAgents,
   getMessagingGroupByPlatform,
   getMessagingGroupsByChannel,
 } from '../db/messaging-groups.js';
+import { deleteDestination, getDestinationByTarget } from '../modules/agent-to-agent/db/agent-destinations.js';
+import { registerApprovalHandler, requestApproval } from '../modules/approvals/primitive.js';
 import { insertMessage } from '../db/session-db.js';
 import { registerDeliveryAction, type DeliveryActionHandler } from '../delivery.js';
 import { readEnvFile } from '../env.js';
@@ -1416,7 +1420,13 @@ export function createSignalAdapter(config: {
     }
     const timestamp = dataMessage.timestamp ? new Date(dataMessage.timestamp).toISOString() : new Date().toISOString();
 
-    const chatName = groupInfo?.groupName ?? (isGroup ? `Group ${groupId?.slice(0, 8)}` : senderName);
+    // Resolve the friendliest available name: the event's own groupName (only
+    // present on group UPDATE events), else the real name from the directory
+    // snapshot (seeded from listGroups on connect + every ~10 min), else a
+    // short id placeholder. This is what gets persisted as the messaging group
+    // name — so approval cards etc. name the group instead of "a signal channel".
+    const snapshotName = isGroup ? groupSnapshots.get(groupId ?? '')?.name : undefined;
+    const chatName = groupInfo?.groupName || snapshotName || (isGroup ? `Group ${groupId?.slice(0, 8)}` : senderName);
 
     setup.onMetadata(platformId, chatName, isGroup);
 
@@ -1777,6 +1787,19 @@ export function createSignalAdapter(config: {
    * ops route through; `updateGroupMembers` delegates here. Consumer-agnostic
    * (LLM path + any non-LLM consumer); exposed on the adapter.
    *
+   * ───────────────────────────────────────────────────────────────────────────
+   * ⛔ MEMBER LABEL IS NOT TO BE IMPLEMENTED HERE — DO NOT ADD `memberLabel` /
+   *    `memberLabelEmoji` TO THIS PRIMITIVE OR TO ANY LLM-FACING TOOL.
+   *
+   * signal-cli's `updateGroup` DOES accept `--member-label`/`--member-label-emoji`,
+   * but the member label is deliberately OFF-LIMITS to the agent. It is the
+   * external authority's honest, out-of-band signal of whether an LLM is wired
+   * to a channel (set by the signal-gateway label sync — see signal-group-ops).
+   * If the LLM could set its own label it could lie about being an AI; keeping
+   * the capability entirely outside the agent's reach is what makes the label
+   * trustworthy. The guard below strips these keys if they ever appear.
+   * ───────────────────────────────────────────────────────────────────────────
+   *
    * ⚠️ VERIFY ON SERV (field names not guessable): adds via `members`
    * (confirmed working), removes via `removeMembers`, admins via `admins`,
    * demote via `removeAdmins`, plus `name`, `description`, `ban`, `unban`.
@@ -1793,6 +1816,9 @@ export function createSignalAdapter(config: {
       removeAdmins?: string[];
       ban?: string[];
       unban?: string[];
+      avatar?: string;
+      link?: 'enabled' | 'enabled-with-approval' | 'disabled';
+      resetLink?: boolean;
     },
   ): Promise<boolean> {
     if (!connected || !tcp || !platformId.startsWith('group:')) return false;
@@ -1800,6 +1826,19 @@ export function createSignalAdapter(config: {
     const list = (v?: string[]) => (v ?? []).filter((x) => typeof x === 'string' && x.length > 0);
     if (typeof fields.name === 'string' && fields.name.length > 0) params.name = fields.name;
     if (typeof fields.description === 'string') params.description = fields.description;
+    // avatar is a path on the DAEMON's filesystem (caller is responsible for
+    // docker-cp'ing the image in first when the daemon is containerized).
+    if (typeof fields.avatar === 'string' && fields.avatar.length > 0) params.avatar = fields.avatar;
+    // Group invite link: `link` sets the state (verified live: JSON-RPC param
+    // `link` with the same enum strings as the CLI); `resetLink` regenerates it.
+    if (fields.link) params.link = fields.link;
+    if (fields.resetLink) params.resetLink = true;
+    // ⛔ INVARIANT: never forward a member label. The label is owned by an
+    // external authority (it tells humans whether an LLM is connected); the
+    // agent must not be able to set it. Strip defensively in case a future
+    // change ever threads these keys through `fields`.
+    delete (params as Record<string, unknown>).memberLabel;
+    delete (params as Record<string, unknown>).memberLabelEmoji;
     if (list(fields.addMembers).length) params.members = list(fields.addMembers);
     if (list(fields.removeMembers).length) params.removeMembers = list(fields.removeMembers);
     if (list(fields.admins).length) params.admins = list(fields.admins);
@@ -1823,6 +1862,232 @@ export function createSignalAdapter(config: {
 
   async function updateGroupMembers(platformId: string, ops: { add?: string[]; remove?: string[] }): Promise<boolean> {
     return updateGroupSettings(platformId, { addMembers: ops.add, removeMembers: ops.remove });
+  }
+
+  /**
+   * Read a group's avatar via signal-cli `getAvatar`. Returns the raw image
+   * bytes, or null if the group has no avatar (signal-cli answers a structured
+   * "Could not find avatar" error in that case — treated as "none", not a
+   * failure) or the fetch fails. `getAvatar` returns the image as base64 in a
+   * `{ data }` field; `listGroups` carries no avatar info, so this is the only
+   * read path.
+   */
+  async function getGroupAvatarBytes(platformId: string): Promise<Buffer | null> {
+    if (!connected || !tcp || !platformId.startsWith('group:')) return null;
+    const params: Record<string, unknown> = { groupId: platformId.slice('group:'.length) };
+    if (config.account) params.account = config.account;
+    try {
+      const res = (await tcp.rpc('getAvatar', params)) as { data?: string } | undefined;
+      if (res && typeof res.data === 'string' && res.data.length > 0) {
+        return Buffer.from(res.data, 'base64');
+      }
+      return null;
+    } catch (err) {
+      log.info('Signal: getAvatar returned no avatar', { platformId, err: String(err) });
+      return null;
+    }
+  }
+
+  /**
+   * Write avatar bytes into the `incoming/` dir of every agent folder wired to
+   * this chat (mounted at /workspace/agent), returning the in-container path the
+   * agent can Read. Mirrors stageAttachmentForChat but for host-held bytes.
+   */
+  function stageAvatarBytes(platformId: string, bytes: Buffer): string | null {
+    const folders = foldersForPlatform(platformId);
+    if (folders.length === 0) return null;
+    const staged = `${platformId
+      .slice('group:'.length)
+      .replace(/[^\w.\-]+/g, '_')
+      .slice(-40)}-avatar.jpg`;
+    let copied = false;
+    for (const folder of folders) {
+      try {
+        const dir = join(GROUPS_DIR, folder, 'incoming');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, staged), bytes);
+        copied = true;
+      } catch (err) {
+        log.info('Signal: avatar stage failed', { folder, err: String(err) });
+      }
+    }
+    return copied ? `/workspace/agent/incoming/${staged}` : null;
+  }
+
+  /**
+   * Set a group's avatar from outbound file bytes (the agent's
+   * `set_group_avatar` tool delivers the image via the outbox). The `updateGroup`
+   * RPC reads the avatar path from the DAEMON's filesystem, so on a containerized
+   * daemon the image is docker-cp'd in first (mirror of sendAttachments).
+   */
+  async function sendGroupAvatar(platformId: string, files: { filename: string; data: Buffer }[]): Promise<void> {
+    if (!connected || !tcp || !platformId.startsWith('group:')) return;
+    if (files.length === 0) {
+      log.info('Signal: setAvatar dropped — no image bytes', { platformId });
+      return;
+    }
+    const file = files[0];
+    const safeName = file.filename.replace(/[/\\\0]/g, '_');
+    const tempPath = join(
+      tmpdir(),
+      `signal-avatar-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName}`,
+    );
+    writeFileSync(tempPath, file.data);
+    const container = config.attachmentContainer;
+    let rpcPath = tempPath;
+    let containerPath: string | null = null;
+    if (container) {
+      containerPath = `/tmp/${basename(tempPath)}`;
+      try {
+        execFileSync('docker', ['cp', tempPath, `${container}:${containerPath}`], { stdio: 'ignore' });
+        rpcPath = containerPath;
+      } catch (err) {
+        log.error('Signal: docker cp of avatar failed', { platformId, err: String(err) });
+      }
+    }
+    try {
+      const ok = await updateGroupSettings(platformId, { avatar: rpcPath });
+      log.info('Signal group avatar set', { platformId, ok });
+    } finally {
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        /* best-effort */
+      }
+      if (container && containerPath) {
+        try {
+          execFileSync('docker', ['exec', '-u', '0', container, 'rm', '-f', containerPath], { stdio: 'ignore' });
+        } catch {
+          /* best-effort in-container cleanup */
+        }
+      }
+    }
+  }
+
+  /**
+   * Read a group's invite link via `listGroups` (no dedicated get-link RPC).
+   * Returns the https://signal.group/... URL, or null when the link is
+   * disabled / not provisioned. `listGroups` is the only source — the field is
+   * `groupInviteLink`.
+   */
+  async function getGroupInviteLink(platformId: string): Promise<string | null> {
+    if (!connected || !tcp || !platformId.startsWith('group:')) return null;
+    const groupId = platformId.slice('group:'.length);
+    try {
+      const params: Record<string, unknown> = {};
+      if (config.account) params.account = config.account;
+      const groups = (await tcp.rpc('listGroups', params)) as
+        | Array<{ id?: string; groupInviteLink?: string }>
+        | undefined;
+      const g = Array.isArray(groups) ? groups.find((x) => x.id === groupId) : undefined;
+      return g && typeof g.groupInviteLink === 'string' && g.groupInviteLink.length > 0 ? g.groupInviteLink : null;
+    } catch (err) {
+      log.info('Signal: getGroupInviteLink failed', { platformId, err: String(err) });
+      return null;
+    }
+  }
+
+  /**
+   * Tear down a group as far as Signal allows: kick every other member, then
+   * quit and purge our local copy. Signal has NO force-delete (a group lives as
+   * long as any member remains), so "delete" = empty it + leave. Order matters:
+   * remove others FIRST so we're the last member when we quit — that sidesteps
+   * the "last admin must hand off (--admin)" rule, since there's no one left to
+   * hand to. Returns a human summary for the agent notification.
+   */
+  async function deleteGroupTeardown(platformId: string): Promise<{ ok: boolean; detail: string }> {
+    if (!connected || !tcp || !platformId.startsWith('group:')) return { ok: false, detail: 'not a group destination' };
+    const groupId = platformId.slice('group:'.length);
+
+    // 1. Enumerate other members (exclude ourselves by number and known ACIs).
+    let others: string[] = [];
+    try {
+      const groups = (await tcp.rpc('listGroups', { account: config.account, groupId })) as Array<
+        Record<string, unknown>
+      >;
+      const g = Array.isArray(groups) ? groups.find((x) => x.id === groupId) : undefined;
+      const members = ((g?.members ?? []) as Array<{ number?: string; uuid?: string }>) || [];
+      others = members
+        .map((m) => m.number || m.uuid || '')
+        .filter((id) => id && id !== config.account && !ownIds.has(id));
+    } catch (err) {
+      log.info('Signal: deleteGroup member enumeration failed', { platformId, err: String(err) });
+    }
+
+    // 2. Kick everyone else (best-effort — a failure here still lets us leave).
+    if (others.length > 0) {
+      await updateGroupSettings(platformId, { removeMembers: others });
+    }
+
+    // 3. Leave and purge local data. `delete: true` ⇄ signal-cli `--delete`.
+    try {
+      const params: Record<string, unknown> = { groupId, delete: true };
+      if (config.account) params.account = config.account;
+      await tcp.rpc('quitGroup', params);
+    } catch (err) {
+      return { ok: false, detail: `removed ${others.length} member(s) but quitGroup failed: ${String(err)}` };
+    }
+    return { ok: true, detail: `removed ${others.length} member(s), left the group, and purged the local copy` };
+  }
+
+  /**
+   * Leave a group WITHOUT tearing it down: the bot quits and purges its local
+   * copy; remaining members keep the group among themselves. If the bot is the
+   * SOLE admin and others remain, Signal blocks the leave until admin is handed
+   * off — so we promote the first other member via quitGroup's `admin` param.
+   */
+  async function leaveGroup(platformId: string): Promise<{ ok: boolean; detail: string }> {
+    if (!connected || !tcp || !platformId.startsWith('group:')) return { ok: false, detail: 'not a group destination' };
+    const groupId = platformId.slice('group:'.length);
+    let handoff: string[] = [];
+    try {
+      const groups = (await tcp.rpc('listGroups', { account: config.account, groupId })) as Array<
+        Record<string, unknown>
+      >;
+      const g = Array.isArray(groups) ? groups.find((x) => x.id === groupId) : undefined;
+      const members = ((g?.members ?? []) as Array<{ number?: string; uuid?: string }>) || [];
+      const others = members.filter((m) => {
+        const id = m.number || m.uuid || '';
+        return id && id !== config.account && !ownIds.has(id);
+      });
+      const admins = ((g?.admins ?? []) as Array<{ number?: string; uuid?: string }>) || [];
+      const selfIsAdmin = admins.some((a) => a.number === config.account || (!!a.uuid && ownIds.has(a.uuid)));
+      const otherAdmins = admins.filter((a) => a.number !== config.account && !(!!a.uuid && ownIds.has(a.uuid)));
+      // Hand off only when we're the LAST admin and there's someone to hand to.
+      if (selfIsAdmin && otherAdmins.length === 0 && others.length > 0) {
+        const id = others[0].number || others[0].uuid;
+        if (id) handoff = [id];
+      }
+    } catch (err) {
+      log.info('Signal: leaveGroup admin check failed', { platformId, err: String(err) });
+    }
+    try {
+      const params: Record<string, unknown> = { groupId, delete: true };
+      if (config.account) params.account = config.account;
+      if (handoff.length) params.admin = handoff;
+      await tcp.rpc('quitGroup', params);
+    } catch (err) {
+      return { ok: false, detail: `quitGroup failed: ${String(err)}` };
+    }
+    return { ok: true, detail: handoff.length ? 'handed off admin and left the group' : 'left the group' };
+  }
+
+  /**
+   * Drop a messaging group from NanoClaw: its wirings, the auto-created
+   * addressing destinations, and the row itself — so a torn-down group stops
+   * appearing as a live destination. Best-effort; logs but never throws.
+   */
+  function unwireMessagingGroup(messagingGroupId: string): void {
+    try {
+      for (const w of getMessagingGroupAgents(messagingGroupId)) {
+        const dest = getDestinationByTarget(w.agent_group_id, 'channel', messagingGroupId);
+        if (dest) deleteDestination(w.agent_group_id, dest.local_name);
+        deleteMessagingGroupAgent(w.id);
+      }
+      deleteMessagingGroup(messagingGroupId);
+    } catch (err) {
+      log.info('Signal: unwireMessagingGroup failed', { messagingGroupId, err: String(err) });
+    }
   }
 
   /** Build + insert an inbound notification to the calling agent's session. */
@@ -1877,8 +2142,23 @@ export function createSignalAdapter(config: {
       notifyAgent(inDb, '⚠️ update_group: the target must be a group destination.');
       return;
     }
+    // ⛔ Member label is owned by an external authority and is NOT settable by
+    // the agent (see updateGroupSettings banner). The tool exposes no such
+    // field, so this only fires on a hand-crafted message — refuse loudly.
+    if ('memberLabel' in content || 'memberLabelEmoji' in content) {
+      log.info('Signal: refused agent attempt to set member label', { platformId });
+      notifyAgent(
+        inDb,
+        '⛔ The member label is set by an external authority to reflect whether an AI is connected — it is not something you can change.',
+      );
+      return;
+    }
     const strList = (v: unknown): string[] | undefined =>
       Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length > 0) : undefined;
+    const link =
+      content.link === 'enabled' || content.link === 'enabled-with-approval' || content.link === 'disabled'
+        ? (content.link as 'enabled' | 'enabled-with-approval' | 'disabled')
+        : undefined;
     const fields = {
       name: typeof content.name === 'string' ? content.name : undefined,
       description: typeof content.description === 'string' ? content.description : undefined,
@@ -1886,12 +2166,14 @@ export function createSignalAdapter(config: {
       removeAdmins: strList(content.removeAdmins),
       ban: strList(content.ban),
       unban: strList(content.unban),
+      link,
+      resetLink: content.resetLink === true ? true : undefined,
     };
     const changed = Object.entries(fields)
       .filter(([, v]) => (Array.isArray(v) ? v.length > 0 : v !== undefined))
       .map(([k]) => k);
     if (changed.length === 0) {
-      notifyAgent(inDb, '⚠️ update_group: nothing to change (provide name/description/admins/ban).');
+      notifyAgent(inDb, '⚠️ update_group: nothing to change (provide name/description/admins/ban/link).');
       return;
     }
     const ok = await updateGroupSettings(platformId, fields);
@@ -1900,6 +2182,106 @@ export function createSignalAdapter(config: {
       ok
         ? `✅ Updated group ${platformId}: ${changed.join(', ')}.`
         : `⚠️ Could not update group ${platformId} (signal-cli rejected it).`,
+    );
+  };
+
+  /**
+   * LLM-path handler: the agent's `get_group_avatar` tool writes a
+   * `{ action: 'get_group_avatar', platformId }` system message; here we fetch
+   * the avatar, stage it into the agent's workspace, and report the path (or
+   * that none is set) so the agent never confabulates having seen an image.
+   */
+  const handleGetGroupAvatar: DeliveryActionHandler = async (content, _session, inDb) => {
+    const platformId = typeof content.platformId === 'string' ? content.platformId : '';
+    if (!platformId.startsWith('group:')) {
+      notifyAgent(inDb, '⚠️ get_group_avatar: the target must be a group destination.');
+      return;
+    }
+    const bytes = await getGroupAvatarBytes(platformId);
+    if (!bytes) {
+      notifyAgent(inDb, `ℹ️ ${platformId} has no group avatar set (or it could not be fetched).`);
+      return;
+    }
+    const staged = stageAvatarBytes(platformId, bytes);
+    notifyAgent(
+      inDb,
+      staged
+        ? `✅ Saved the group avatar for ${platformId} to ${staged} (${Math.round(bytes.length / 1024)} KB). Read it from there.`
+        : `⚠️ Fetched the avatar for ${platformId} but could not stage it into your workspace.`,
+    );
+  };
+
+  /**
+   * LLM-path handler: the agent's `get_group_link` tool writes a
+   * `{ action: 'get_group_link', platformId }` system message; here we read the
+   * invite link and report it (or that it is disabled) so the agent never
+   * confabulates a URL.
+   */
+  const handleGetGroupLink: DeliveryActionHandler = async (content, _session, inDb) => {
+    const platformId = typeof content.platformId === 'string' ? content.platformId : '';
+    if (!platformId.startsWith('group:')) {
+      notifyAgent(inDb, '⚠️ get_group_link: the target must be a group destination.');
+      return;
+    }
+    const link = await getGroupInviteLink(platformId);
+    notifyAgent(
+      inDb,
+      link
+        ? `🔗 Invite link for ${platformId}: ${link}`
+        : `ℹ️ ${platformId} has no active invite link. Enable one with update_group({ link: "enabled" }).`,
+    );
+  };
+
+  /**
+   * LLM-path handler for `delete_group` — DESTRUCTIVE, so it does NOT execute
+   * directly. It raises a standard approval card to an owner/admin; the actual
+   * teardown runs only on approve, via the registered 'delete_group' approval
+   * handler (see setup()). The tool's confirm:true is the agent-side guard;
+   * this card is the human-side guard.
+   */
+  const handleDeleteGroup: DeliveryActionHandler = async (content, session, inDb) => {
+    const platformId = typeof content.platformId === 'string' ? content.platformId : '';
+    if (!platformId.startsWith('group:')) {
+      notifyAgent(inDb, '⚠️ delete_group: the target must be a group destination.');
+      return;
+    }
+    const mg = getMessagingGroupByPlatform('signal', platformId);
+    const label = mg?.name ? `"${mg.name}"` : platformId;
+    const agentName = getAgentGroup(session.agent_group_id)?.name ?? 'An agent';
+    await requestApproval({
+      session,
+      agentName,
+      action: 'delete_group',
+      payload: { platformId },
+      title: '⚠️ Delete group',
+      question: `${agentName} wants to TEAR DOWN ${label}: remove all members, leave, and unwire it. This is irreversible. Approve?`,
+    });
+    notifyAgent(
+      inDb,
+      `🔐 Teardown of ${label} needs admin approval — a card has been sent. It won't proceed until approved.`,
+    );
+  };
+
+  /**
+   * LLM-path handler for `leave_group` — the bot quits the group (less
+   * destructive than delete: others keep it) and unwires it from NanoClaw.
+   * Not approval-gated; leaving is reversible (the bot can be re-added).
+   */
+  const handleLeaveGroup: DeliveryActionHandler = async (content, _session, inDb) => {
+    const platformId = typeof content.platformId === 'string' ? content.platformId : '';
+    if (!platformId.startsWith('group:')) {
+      notifyAgent(inDb, '⚠️ leave_group: the target must be a group destination.');
+      return;
+    }
+    const mg = getMessagingGroupByPlatform('signal', platformId);
+    const label = mg?.name ? `"${mg.name}"` : platformId;
+    const res = await leaveGroup(platformId);
+    if (res.ok && mg) unwireMessagingGroup(mg.id);
+    notifyAgent(
+      inDb,
+      res.ok
+        ? `✅ Left ${label}: ${res.detail}. It is no longer wired to you.`
+        : `⚠️ leave_group on ${label} failed: ${res.detail}`,
     );
   };
 
@@ -2051,6 +2433,37 @@ export function createSignalAdapter(config: {
       log.info('Signal reaction sent', { platformId, emoji, targetTimestamp });
     } catch (err) {
       log.error('Signal: sendReaction failed', { platformId, emoji, err });
+    }
+  }
+
+  // Pin / unpin a message. signal-cli targets it by (author, timestamp) — the
+  // same pair reactions use — so we resolve the author from the inbound cache
+  // (reactionTargets), which is populated for every message seen and every
+  // message we sent. pinDuration is seconds; -1 = forever (pin only).
+  async function sendPin(platformId: string, targetMsgId: string, duration: number, unpin: boolean): Promise<void> {
+    if (!connected || !tcp) return;
+    const bareId = targetMsgId.split(':')[0];
+    const targetTimestamp = Number(bareId);
+    if (!Number.isFinite(targetTimestamp) || targetTimestamp <= 0) {
+      log.info('Signal: dropping malformed pin', { platformId, targetMsgId, unpin });
+      return;
+    }
+    const isGroup = platformId.startsWith('group:');
+    const targetAuthor = isGroup ? reactionTargets.get(bareId) : platformId;
+    if (!targetAuthor) {
+      log.info('Signal: no author known for pin target', { platformId, targetMsgId, ...authorCacheMissInfo() });
+      return;
+    }
+    const params: Record<string, unknown> = { targetAuthor, targetTimestamp };
+    if (config.account) params.account = config.account;
+    if (isGroup) params.groupId = platformId.slice('group:'.length);
+    else params.recipient = [platformId];
+    if (!unpin) params.pinDuration = duration; // -1 forever
+    try {
+      await tcp.rpc(unpin ? 'sendUnpinMessage' : 'sendPinMessage', params);
+      log.info(`Signal ${unpin ? 'unpin' : 'pin'} sent`, { platformId, targetTimestamp });
+    } catch (err) {
+      log.error(`Signal: ${unpin ? 'unpin' : 'pin'} failed`, { platformId, targetTimestamp, err });
     }
   }
 
@@ -2419,6 +2832,28 @@ export function createSignalAdapter(config: {
         registerDeliveryAction('create_group', handleCreateGroup);
         registerDeliveryAction('update_group_members', handleUpdateGroupMembers);
         registerDeliveryAction('update_group', handleUpdateGroup);
+        registerDeliveryAction('get_group_avatar', handleGetGroupAvatar);
+        registerDeliveryAction('get_group_link', handleGetGroupLink);
+        registerDeliveryAction('delete_group', handleDeleteGroup);
+        registerDeliveryAction('leave_group', handleLeaveGroup);
+        // Destructive teardown runs only after a human approves the card raised
+        // by handleDeleteGroup. The teardown + unwire happen here, on approve.
+        registerApprovalHandler('delete_group', async ({ payload, notify }) => {
+          const platformId = typeof payload.platformId === 'string' ? payload.platformId : '';
+          if (!platformId.startsWith('group:')) {
+            notify('⚠️ delete_group: invalid target.');
+            return;
+          }
+          const mg = getMessagingGroupByPlatform('signal', platformId);
+          const label = mg?.name ? `"${mg.name}"` : platformId;
+          const res = await deleteGroupTeardown(platformId);
+          if (res.ok && mg) unwireMessagingGroup(mg.id);
+          notify(
+            res.ok
+              ? `✅ Tore down ${label}: ${res.detail}. It is no longer wired to you.`
+              : `⚠️ delete_group on ${label} did not fully complete: ${res.detail}`,
+          );
+        });
         createGroupActionRegistered = true;
       }
     },
@@ -2470,6 +2905,15 @@ export function createSignalAdapter(config: {
         return undefined;
       }
 
+      // Pin / unpin operations from the agent's pin_message / unpin_message
+      // tools. content: { operation: 'pin'|'unpin', messageId, duration? }.
+      if (content && typeof content === 'object' && (content.operation === 'pin' || content.operation === 'unpin')) {
+        const durRaw = Number((content as Record<string, unknown>).duration);
+        const duration = Number.isFinite(durRaw) && durRaw > 0 ? durRaw : -1;
+        await sendPin(platformId, String(content.messageId ?? ''), duration, content.operation === 'unpin');
+        return undefined;
+      }
+
       // Poll operation from the agent's create_poll tool. content:
       //   { operation: 'poll', question, options: [...], multiple?: bool }
       if (content && typeof content === 'object' && content.operation === 'poll') {
@@ -2484,6 +2928,14 @@ export function createSignalAdapter(config: {
           return undefined;
         }
         return await sendPoll(platformId, question, options, multiple);
+      }
+
+      // Set-group-avatar operation from the agent's set_group_avatar tool. The
+      // image bytes arrive resolved in message.files (delivered via the outbox).
+      //   { operation: 'setAvatar', files: ['<image>'] }
+      if (content && typeof content === 'object' && content.operation === 'setAvatar') {
+        await sendGroupAvatar(platformId, message.files ?? []);
+        return undefined;
       }
 
       // Guard: any other explicit operation the adapter doesn't implement.

@@ -552,6 +552,13 @@ export const sendVoice: McpToolDefinition = {
   },
 };
 
+// ⛔ DO NOT ADD A MEMBER-LABEL PARAMETER (memberLabel / memberLabelEmoji) TO
+// THIS TOOL OR ANY OTHER AGENT TOOL. The per-member label is owned by an
+// external authority (the signal-gateway label sync) and exists to tell humans,
+// honestly and out-of-band, whether an LLM is connected to a channel. An agent
+// that could set its own label could lie about being an AI; the capability is
+// kept entirely outside the agent's reach on purpose. The host adapter strips
+// and refuses these keys defensively (see updateGroupSettings in signal.ts).
 export const updateGroup: McpToolDefinition = {
   tool: {
     name: 'update_group',
@@ -560,6 +567,8 @@ export const updateGroup: McpToolDefinition = {
       '`to` is the group destination name (omit if the current conversation IS the group). Provide any of: ' +
       '`name`, `description`, `addAdmins`, `removeAdmins`, `ban`, `unban` (the list fields take platform ids, ' +
       'e.g. phone numbers for Signal). To add/remove ordinary members use `update_group_members` instead. ' +
+      'You can also control the group invite link: `link` ("enabled", "enabled-with-approval", or "disabled") ' +
+      'and `resetLink` (regenerate the link URL). To read the current link, use `get_group_link`. ' +
       'You get a follow-up message with the outcome. Group-capable channels only (e.g. Signal).',
     inputSchema: {
       type: 'object' as const,
@@ -571,6 +580,12 @@ export const updateGroup: McpToolDefinition = {
         removeAdmins: { type: 'array', items: { type: 'string' }, description: 'Admins to demote' },
         ban: { type: 'array', items: { type: 'string' }, description: 'People to ban from the group' },
         unban: { type: 'array', items: { type: 'string' }, description: 'People to unban' },
+        link: {
+          type: 'string',
+          enum: ['enabled', 'enabled-with-approval', 'disabled'],
+          description: 'Group invite link state: on, on but admins approve joiners, or off',
+        },
+        resetLink: { type: 'boolean', description: 'Regenerate the invite link (invalidates the old URL)' },
       },
       required: [],
     },
@@ -584,15 +599,22 @@ export const updateGroup: McpToolDefinition = {
     const removeAdmins = strList(args.removeAdmins);
     const ban = strList(args.ban);
     const unban = strList(args.unban);
+    const link =
+      args.link === 'enabled' || args.link === 'enabled-with-approval' || args.link === 'disabled'
+        ? args.link
+        : undefined;
+    const resetLink = args.resetLink === true;
     if (
       name === undefined &&
       description === undefined &&
       addAdmins.length === 0 &&
       removeAdmins.length === 0 &&
       ban.length === 0 &&
-      unban.length === 0
+      unban.length === 0 &&
+      link === undefined &&
+      !resetLink
     ) {
-      return err('Provide at least one change (name, description, addAdmins, removeAdmins, ban, or unban).');
+      return err('Provide at least one change (name, description, addAdmins, removeAdmins, ban, unban, link, or resetLink).');
     }
 
     const routing = resolveRouting(args.to as string | undefined);
@@ -614,6 +636,8 @@ export const updateGroup: McpToolDefinition = {
         removeAdmins,
         ban,
         unban,
+        link,
+        resetLink,
       }),
     });
 
@@ -668,6 +692,297 @@ export const createPoll: McpToolDefinition = {
   },
 };
 
+export const setGroupAvatar: McpToolDefinition = {
+  tool: {
+    name: 'set_group_avatar',
+    description:
+      "Set a group's avatar (the group photo) from an image file. `path` is the image (relative to " +
+      '/workspace/agent/ or absolute); `to` is the group destination name (omit if the current chat IS the group). ' +
+      'Use any image you have in your workspace — fetched, generated, or received. Group-capable channels only (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        path: { type: 'string', description: 'Image file path (relative to /workspace/agent/ or absolute)' },
+        to: { type: 'string', description: 'Group destination name (optional if the current chat is the group)' },
+      },
+      required: ['path'],
+    },
+  },
+  async handler(args) {
+    const filePath = args.path as string;
+    if (!filePath) return err('path is required');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+    if (!routing.platform_id.startsWith('group:')) {
+      return err(`"${routing.resolvedName}" is not a group — set_group_avatar only works on group destinations.`);
+    }
+
+    const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve('/workspace/agent', filePath);
+    if (!fs.existsSync(resolvedPath)) return err(`File not found: ${filePath}`);
+
+    const id = generateId();
+    const filename = path.basename(resolvedPath);
+    const outboxDir = path.join('/workspace/outbox', id);
+    fs.mkdirSync(outboxDir, { recursive: true });
+    fs.copyFileSync(resolvedPath, path.join(outboxDir, filename));
+
+    writeMessageOut({
+      id,
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ operation: 'setAvatar', files: [filename] }),
+    });
+
+    log(`set_group_avatar: ${id} → ${routing.resolvedName} (${filename})`);
+    return ok(`Group avatar update queued for ${routing.resolvedName}.`);
+  },
+};
+
+export const getGroupAvatar: McpToolDefinition = {
+  tool: {
+    name: 'get_group_avatar',
+    description:
+      "Fetch a group's current avatar (the group photo) and save it into your workspace so you can Read/inspect it. " +
+      '`to` is the group destination name (omit if the current chat IS the group). The call returns immediately; ' +
+      "you'll get a **follow-up message** with the saved image path, or a note that no avatar is set — wait for it. " +
+      'Group-capable channels only (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Group destination name (optional if the current chat is the group)' },
+      },
+      required: [],
+    },
+  },
+  async handler(args) {
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+    if (!routing.platform_id.startsWith('group:')) {
+      return err(`"${routing.resolvedName}" is not a group — get_group_avatar only works on group destinations.`);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({
+        action: 'get_group_avatar',
+        platformId: routing.platform_id,
+        channelType: routing.channel_type,
+      }),
+    });
+
+    log(`get_group_avatar: ${routing.resolvedName}`);
+    return ok(`Avatar fetch queued for ${routing.resolvedName} — you'll get a follow-up with the saved path.`);
+  },
+};
+
+export const getGroupLink: McpToolDefinition = {
+  tool: {
+    name: 'get_group_link',
+    description:
+      "Fetch a group's invite link (the https://signal.group/... URL people use to join). `to` is the group " +
+      'destination name (omit if the current chat IS the group). Returns immediately; you get a **follow-up ' +
+      'message** with the link URL, or a note that the link is disabled (enable it with ' +
+      '`update_group({ link: "enabled" })`). Group-capable channels only (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Group destination name (optional if the current chat is the group)' },
+      },
+      required: [],
+    },
+  },
+  async handler(args) {
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+    if (!routing.platform_id.startsWith('group:')) {
+      return err(`"${routing.resolvedName}" is not a group — get_group_link only works on group destinations.`);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({
+        action: 'get_group_link',
+        platformId: routing.platform_id,
+        channelType: routing.channel_type,
+      }),
+    });
+
+    log(`get_group_link: ${routing.resolvedName}`);
+    return ok(`Group link fetch queued for ${routing.resolvedName} — you'll get a follow-up with the URL.`);
+  },
+};
+
+// Shared body for pin/unpin — both target a message by (author, timestamp) and
+// accept the same dual id form as add_reaction (small = NanoClaw seq #N,
+// 13-digit = platform/Signal timestamp straight from a notification).
+function queuePinOp(op: 'pin' | 'unpin', args: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  const seq = Number(args.messageId);
+  if (!seq) return err('messageId is required');
+
+  if (seq >= 1e12) {
+    const routing = getSessionRouting();
+    if (!routing || !routing.channel_type || !routing.platform_id) {
+      return err(`Cannot determine destination for platform-id ${op}`);
+    }
+    writeMessageOut({
+      id: generateId(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ operation: op, messageId: String(seq), ...extra }),
+    });
+    log(`${op}_message: platform-id ${seq}`);
+    return ok(`${op === 'pin' ? 'Pin' : 'Unpin'} queued for message ${seq}`);
+  }
+
+  const platformId = getMessageIdBySeq(seq);
+  if (!platformId) return err(`Message #${seq} not found`);
+  const routing = getRoutingBySeq(seq);
+  if (!routing || !routing.channel_type || !routing.platform_id) {
+    return err(`Cannot determine destination for message #${seq}`);
+  }
+  writeMessageOut({
+    id: generateId(),
+    kind: 'chat',
+    platform_id: routing.platform_id,
+    channel_type: routing.channel_type,
+    thread_id: routing.thread_id,
+    content: JSON.stringify({ operation: op, messageId: platformId, ...extra }),
+  });
+  log(`${op}_message: #${seq} → ${platformId}`);
+  return ok(`${op === 'pin' ? 'Pin' : 'Unpin'} queued for #${seq}`);
+}
+
+export const pinMessage: McpToolDefinition = {
+  tool: {
+    name: 'pin_message',
+    description:
+      'Pin a message to the top of a group (or chat) so members see it prominently. Pass the `messageId` (the ' +
+      'numeric id shown for the message). Pins anyone\'s message, not just yours. Optional `durationSeconds` — ' +
+      'how long it stays pinned; omit (or pass -1) for indefinitely. Group-capable channels (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        messageId: { type: 'integer', description: 'Message ID (the numeric id shown in messages) to pin' },
+        durationSeconds: { type: 'integer', description: 'How long to keep it pinned (seconds); -1 or omit = forever' },
+      },
+      required: ['messageId'],
+    },
+  },
+  async handler(args) {
+    const dur = Number(args.durationSeconds);
+    const duration = Number.isFinite(dur) && dur > 0 ? dur : -1;
+    return queuePinOp('pin', args, { duration });
+  },
+};
+
+export const unpinMessage: McpToolDefinition = {
+  tool: {
+    name: 'unpin_message',
+    description:
+      'Unpin a previously pinned message. Pass the `messageId` (the numeric id shown for the message). ' +
+      'Group-capable channels (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        messageId: { type: 'integer', description: 'Message ID (the numeric id shown in messages) to unpin' },
+      },
+      required: ['messageId'],
+    },
+  },
+  async handler(args) {
+    return queuePinOp('unpin', args);
+  },
+};
+
+export const deleteGroup: McpToolDefinition = {
+  tool: {
+    name: 'delete_group',
+    description:
+      '⚠️ DESTRUCTIVE, IRREVERSIBLE. Tear down a group: removes ALL other members, then you leave and forget it. ' +
+      "Signal has no true \"delete\" (a group lives while anyone remains), so this empties it and you exit — it's the " +
+      'closest thing. Also unwires the group from you in NanoClaw. `to` is the group destination (omit if the current ' +
+      'chat IS the group). You MUST pass `confirm: true`, AND a human owner/admin must approve the card this raises ' +
+      'before anything happens — it will not proceed on your say-so alone. Be sure you have the right group; there is ' +
+      'no undo. To just exit a group without tearing it down, use `leave_group`. Group-capable channels (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Group destination name (optional if the current chat is the group)' },
+        confirm: { type: 'boolean', description: 'Must be true to proceed — guards against accidental teardown' },
+      },
+      required: ['confirm'],
+    },
+  },
+  async handler(args) {
+    if (args.confirm !== true) {
+      return err('delete_group is destructive and irreversible. Re-issue with confirm:true once you are certain.');
+    }
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+    if (!routing.platform_id.startsWith('group:')) {
+      return err(`"${routing.resolvedName}" is not a group — delete_group only works on group destinations.`);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({
+        action: 'delete_group',
+        platformId: routing.platform_id,
+        channelType: routing.channel_type,
+      }),
+    });
+
+    log(`delete_group: ${routing.resolvedName} (confirmed)`);
+    return ok(`Teardown of ${routing.resolvedName} queued — you'll get a follow-up with the result.`);
+  },
+};
+
+export const leaveGroup: McpToolDefinition = {
+  tool: {
+    name: 'leave_group',
+    description:
+      'Leave a group: you quit and forget it, but the other members keep it — less drastic than `delete_group` ' +
+      '(which empties it). Also unwires the group from you in NanoClaw. If you are the only admin, admin is handed ' +
+      'to another member automatically so the exit is not blocked. `to` is the group destination (omit if the ' +
+      'current chat IS the group). You get a follow-up message with the result. Group-capable channels (e.g. Signal).',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Group destination name (optional if the current chat is the group)' },
+      },
+      required: [],
+    },
+  },
+  async handler(args) {
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+    if (!routing.platform_id.startsWith('group:')) {
+      return err(`"${routing.resolvedName}" is not a group — leave_group only works on group destinations.`);
+    }
+
+    writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({
+        action: 'leave_group',
+        platformId: routing.platform_id,
+        channelType: routing.channel_type,
+      }),
+    });
+
+    log(`leave_group: ${routing.resolvedName}`);
+    return ok(`Leaving ${routing.resolvedName} — you'll get a follow-up with the result.`);
+  },
+};
+
 registerTools([
   sendMessage,
   sendFile,
@@ -680,4 +995,11 @@ registerTools([
   updateGroup,
   sendVoice,
   createPoll,
+  setGroupAvatar,
+  getGroupAvatar,
+  getGroupLink,
+  pinMessage,
+  unpinMessage,
+  deleteGroup,
+  leaveGroup,
 ]);
