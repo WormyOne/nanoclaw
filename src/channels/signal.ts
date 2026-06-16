@@ -46,6 +46,31 @@ interface DaemonHandle {
   isExited: () => boolean;
 }
 
+/**
+ * Delete daemon-side `/tmp` staging files AFTER a grace period rather than
+ * immediately. signal-cli's `send`/`updateGroup` RPCs RETURN before the
+ * attachment/avatar UPLOAD to Signal's CDN finishes (the upload is async), so
+ * deleting the staged file the instant the RPC resolves RACES that upload:
+ * large/slow payloads (animated GIFs, group avatars) lose the race and the
+ * daemon hits `AttachmentInvalidException: ... No such file or directory` — the
+ * attachment never arrives and an avatar change distributes as "removed". Small
+ * fast files win the race, which is why it looked intermittent. Deferring the
+ * `rm` lets every upload complete first. Host-side temp files are NOT deferred:
+ * signal-cli only ever reads the in-container copy, so they're free immediately.
+ * unref() so a pending timer never holds up shutdown.
+ */
+function deferDaemonTmpCleanup(container: string | undefined, containerPaths: string[], delayMs = 90_000): void {
+  if (!container || containerPaths.length === 0) return;
+  const timer = setTimeout(() => {
+    try {
+      execFileSync('docker', ['exec', '-u', '0', container, 'rm', '-f', ...containerPaths], { stdio: 'ignore' });
+    } catch {
+      /* best-effort; the daemon's /tmp clears on container restart regardless */
+    }
+  }, delayMs);
+  timer.unref?.();
+}
+
 function spawnSignalDaemon(cliPath: string, account: string, host: string, port: number): DaemonHandle {
   const args: string[] = [];
   if (account) args.push('-a', account);
@@ -1955,13 +1980,10 @@ export function createSignalAdapter(config: {
       } catch {
         /* best-effort */
       }
-      if (container && containerPath) {
-        try {
-          execFileSync('docker', ['exec', '-u', '0', container, 'rm', '-f', containerPath], { stdio: 'ignore' });
-        } catch {
-          /* best-effort in-container cleanup */
-        }
-      }
+      // Defer the daemon-side rm: the avatar upload (for distribution to other
+      // members) is async after the RPC returns; deleting now would race it and
+      // the change distributes as "removed". See deferDaemonTmpCleanup.
+      deferDaemonTmpCleanup(container, containerPath ? [containerPath] : []);
     }
   }
 
@@ -2718,15 +2740,11 @@ export function createSignalAdapter(config: {
           /* best-effort cleanup */
         }
       }
-      if (container && containerPaths.length > 0) {
-        try {
-          // -u 0: docker cp writes the file as root and /tmp is sticky, so a
-          // non-root exec can't unlink it. Cleanup is best-effort regardless.
-          execFileSync('docker', ['exec', '-u', '0', container, 'rm', '-f', ...containerPaths], { stdio: 'ignore' });
-        } catch {
-          /* best-effort in-container cleanup */
-        }
-      }
+      // Defer the daemon-side rm: signal-cli uploads attachments asynchronously
+      // after `send` returns, so an immediate rm races the upload and large
+      // files (GIFs) fail with AttachmentInvalidException. See deferDaemonTmpCleanup.
+      // (-u 0 inside: docker cp writes as root and /tmp is sticky.)
+      deferDaemonTmpCleanup(container, containerPaths);
     }
   }
 
