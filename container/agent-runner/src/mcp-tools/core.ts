@@ -571,6 +571,53 @@ export const sendVoice: McpToolDefinition = {
 // that could set its own label could lie about being an AI; the capability is
 // kept entirely outside the agent's reach on purpose. The host adapter strips
 // and refuses these keys defensively (see updateGroupSettings in signal.ts).
+export const sendSong: McpToolDefinition = {
+  tool: {
+    name: 'send_song',
+    description:
+      'Sing! Synthesize the given lyrics as actually-SUNG audio (Bark) and deliver it as a voice note. Different ' +
+      'from send_voice, which only speaks (plain Piper TTS) — this one carries a melody. Great for short, fun ' +
+      'musical replies. ⏳ SLOW: generation is well slower than realtime (a short line can take a minute or two on ' +
+      'this host) and the voice note arrives after a delay — so tell the user it is on its way, and call ' +
+      'set_typing({ active: true }) before ending your turn so they see activity while it renders. Keep it SHORT ' +
+      '(a line or two). `to` is optional with a single destination; `voice` is an optional Bark speaker preset ' +
+      '(e.g. "v2/en_speaker_6"). Group/voice-capable channels (e.g. Signal); requires the Bark sidecar.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        text: { type: 'string', description: 'The lyrics to sing (keep it short — a line or two)' },
+        to: { type: 'string', description: 'Destination name. Optional if you have only one destination.' },
+        voice: { type: 'string', description: 'Optional Bark speaker preset, e.g. "v2/en_speaker_6"' },
+      },
+      required: ['text'],
+    },
+  },
+  async handler(args) {
+    const text = (args.text as string)?.trim();
+    if (!text) return err('text is required');
+    const voice = typeof args.voice === 'string' && args.voice.trim() ? args.voice.trim() : undefined;
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    writeMessageOut({
+      id: generateId(),
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ operation: 'song', text, ...(voice ? { voice } : {}) }),
+    });
+
+    log(`send_song: → ${routing.resolvedName} (${text.length} chars)`);
+    return ok(
+      `Song queued for ${routing.resolvedName}. It renders slowly (this host sings well slower than realtime), ` +
+        `so the voice note will arrive after a delay — let the user know and consider set_typing.`,
+    );
+  },
+};
+
 export const updateGroup: McpToolDefinition = {
   tool: {
     name: 'update_group',
@@ -1006,6 +1053,7 @@ registerTools([
   updateGroupMembers,
   updateGroup,
   sendVoice,
+  sendSong,
   createPoll,
   setGroupAvatar,
   getGroupAvatar,

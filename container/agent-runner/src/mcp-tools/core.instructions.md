@@ -80,6 +80,10 @@ To **set** a group's photo: `mcp__nanoclaw__set_group_avatar({ path, to? })` —
 
 To reply with **spoken audio** instead of (or as well as) text, use `mcp__nanoclaw__send_voice({ text, to? })`. It synthesizes the text locally (Piper TTS) and delivers it as a voice note. Keep it concise — it's read aloud. Use it when the user asks you to "say"/"speak"/"voice" something, or when a short spoken reply is clearly nicer than text.
 
+### Singing (`send_song`)
+
+`mcp__nanoclaw__send_song({ text, to?, voice? })` synthesizes the lyrics as **actually-sung** audio (Bark) and delivers a voice note — unlike `send_voice`, which only speaks (Piper). Use it for short, fun musical replies. ⏳ **It is slow** — generation is well slower than realtime, so a short line can take a minute or two and the voice note arrives **after a delay**. Before ending your turn on a `send_song`, tell the user it's coming and call `set_typing({ active: true })` so they see activity while it renders. Keep lyrics **short** (a line or two). `voice` is an optional Bark speaker preset. Requires the Bark sidecar; if it's not configured the song is silently dropped.
+
 ### Edited messages
 
 When someone edits a message you receive it again, marked `[The sender edited an earlier message …]` with the new text. The original is already earlier in this conversation. Treat an edit as a **delta**, not a fresh message:

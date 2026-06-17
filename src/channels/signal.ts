@@ -723,6 +723,9 @@ export function createSignalAdapter(config: {
   // Local whisper-asr sidecar endpoint for inbound voice-note transcription
   // (e.g. http://127.0.0.1:9000/asr). Unset → voice notes surface as a file.
   whisperUrl?: string;
+  // Local Bark singing/TTS sidecar endpoint (e.g. http://127.0.0.1:9001/sing).
+  // Returns ogg/opus. Unset → send_song reports the feature isn't available.
+  barkUrl?: string;
 }): ChannelAdapter {
   let daemon: DaemonHandle | null = null;
   let tcp: SignalTcpClient | null = null;
@@ -1199,6 +1202,39 @@ export function createSignalAdapter(config: {
           /* best-effort */
         }
       }
+    }
+  }
+
+  /**
+   * Synthesize SUNG (or spoken) audio from text via the Bark sidecar
+   * (config.barkUrl, returns ogg/opus). Returns the bytes ready to deliver as a
+   * voice note, or null when no sidecar is configured or it fails. Bark is
+   * CPU-bound and SLOW here — a short line can take a minute or two, so callers
+   * run this off the agent's turn (host-side, in deliver()).
+   */
+  async function synthesizeSong(text: string, voice?: string): Promise<Buffer | null> {
+    const url = config.barkUrl;
+    if (!url) return null;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text, voice: voice || undefined, sing: true }),
+      });
+      if (!res.ok) {
+        log.info('Signal: bark sidecar non-ok response', { status: res.status });
+        return null;
+      }
+      const ab = await res.arrayBuffer();
+      log.info('Signal: bark synthesis done', {
+        bytes: ab.byteLength,
+        rtf: res.headers.get('x-bark-rtf'),
+        genSeconds: res.headers.get('x-bark-gen-seconds'),
+      });
+      return Buffer.from(ab);
+    } catch (err) {
+      log.info('Signal: bark synthesis failed', { err: String(err) });
+      return null;
     }
   }
 
@@ -2974,6 +3010,26 @@ export function createSignalAdapter(config: {
         return undefined;
       }
 
+      // Sing operation from the agent's send_song tool — synthesize sung audio
+      // via the Bark sidecar (slow, host-side) and deliver as a voice note.
+      //   { operation: 'song', text, voice? }
+      if (content && typeof content === 'object' && content.operation === 'song') {
+        const c = content as Record<string, unknown>;
+        const text = String(c.text ?? '').trim();
+        const voice = typeof c.voice === 'string' ? c.voice : undefined;
+        if (!text) {
+          log.info('Signal: song dropped — empty text', { platformId });
+          return undefined;
+        }
+        const ogg = await synthesizeSong(text, voice);
+        if (!ogg) {
+          log.info('Signal: song synthesis unavailable/failed', { platformId });
+          return undefined;
+        }
+        await sendAttachments(platformId, [{ filename: 'song.ogg', data: ogg }], true);
+        return undefined;
+      }
+
       // Guard: any other explicit operation the adapter doesn't implement.
       // Without this, an unhandled op that happens to carry a `text` field
       // falls through to the plain-send path below and is delivered as a NEW
@@ -3132,6 +3188,7 @@ registerChannelAdapter('signal', {
       'SIGNAL_ATTACHMENT_CONTAINER',
       'SIGNAL_ATTACHMENT_CONTAINER_DIR',
       'WHISPER_URL',
+      'BARK_URL',
     ]);
 
     const account = process.env.SIGNAL_ACCOUNT || envVars.SIGNAL_ACCOUNT || '';
@@ -3165,6 +3222,7 @@ registerChannelAdapter('signal', {
     const attachmentContainerDir =
       process.env.SIGNAL_ATTACHMENT_CONTAINER_DIR || envVars.SIGNAL_ATTACHMENT_CONTAINER_DIR || undefined;
     const whisperUrl = process.env.WHISPER_URL || envVars.WHISPER_URL || undefined;
+    const barkUrl = process.env.BARK_URL || envVars.BARK_URL || undefined;
 
     return createSignalAdapter({
       cliPath,
@@ -3176,6 +3234,7 @@ registerChannelAdapter('signal', {
       attachmentContainer,
       attachmentContainerDir,
       whisperUrl,
+      barkUrl,
     });
   },
 });
